@@ -1,0 +1,68 @@
+import { createRouter, createWebHistory } from 'vue-router'
+
+import FilePreview from '../views/FilePreview.vue'
+import FileUpload from '../views/FileUpload.vue'
+import Home from '../views/Home.vue'
+import ProjectDetail from '../views/ProjectDetail.vue'
+import ProjectList from '../views/ProjectList.vue'
+import { normalizeWorkbenchTab } from '../utils/workbenchNavigation'
+
+const routes = [
+  {
+    path: '/',
+    name: 'home',
+    component: Home,
+    meta: { navKey: 'home', title: '首页' }
+  },
+  {
+    path: '/projects',
+    name: 'projects',
+    component: ProjectList,
+    meta: { navKey: 'project-management', title: '项目管理' }
+  },
+  {
+    path: '/projects/:id',
+    name: 'project-detail',
+    component: ProjectDetail,
+    props: true,
+    meta: { navKey: 'project-workbench', title: '评标项目' }
+  },
+  {
+    path: '/projects/:id/upload/:fileType',
+    name: 'file-upload',
+    component: FileUpload,
+    props: true,
+    meta: { navKey: 'project-workbench', title: '文件上传' }
+  },
+  {
+    path: '/file-preview/:fileId',
+    name: 'file-preview',
+    component: FilePreview,
+    props: true,
+    meta: {
+      navKey: 'standalone-preview',
+      title: '附件预览',
+      standalonePreview: true
+    }
+  }
+]
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes
+})
+
+router.beforeEach((to) => {
+  if (to.name !== 'project-detail') return true
+  const normalized = normalizeWorkbenchTab(to.query?.tab)
+  if (String(to.query?.tab || '') === normalized) return true
+  return {
+    name: 'project-detail',
+    params: to.params,
+    query: { ...to.query, tab: normalized },
+    hash: to.hash,
+    replace: true
+  }
+})
+
+export default router

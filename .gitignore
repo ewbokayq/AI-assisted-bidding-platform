@@ -1,0 +1,93 @@
+# 真实环境配置。示例模板可以提交。
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / 前端构建
+node_modules/
+dist/
+.vite/
+
+# IDE 与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 日志、缓存、临时文件
+logs/
+*.log
+.cache/
+**/.cache/
+temp/
+tmp/
+preview_cache/
+
+# 同事独立应用的本地数据。每个应用使用自己的目录，不放入仓库。
+apps/*/data/
+apps/*/uploads/
+apps/*/.env
+apps/*/.env.*
+!apps/*/.env.example
+
+# 运行数据。这些目录由程序在运行环境中创建，不能进入仓库。
+uploads/
+parsed_results/
+chroma_db/
+run_artifacts/
+reports/
+exports/
+mineru_output/
+mineru_temp/
+vector_store/
+faiss_index/
+test_output/
+hf_cache/
+**/hf_cache/
+**/model_cache/
+**/checkpoints/
+
+# 数据库文件与备份。不忽略今后可能提交的结构迁移脚本。
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+*.sql.gz
+*backup*.sql
+
+# 模型权重与其他大体积运行产物
+*.safetensors
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.ckpt
+
+# 私钥、证书和凭据
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_rsa.pub
+id_ed25519
+id_ed25519.pub
+credentials.json
+secrets.json
