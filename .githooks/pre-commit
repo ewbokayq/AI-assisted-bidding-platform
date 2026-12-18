@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""仓库级 Pre-commit 安全检查钩子。
+
+每次执行 git commit（含 Cursor 内置提交）时自动扫描暂存区（index）实际内容：
+- 发现明确敏感信息或敏感文件时自动阻止提交并输出中文提示。
+- 扫描过程异常时采用失败即阻断策略，防止未经检查的代码被提交。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+HOOK_DIR = os.path.dirname(os.path.realpath(__file__))
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)
+
+try:
+    from security_scanner import (  # noqa: E402
+        ScannerError,
+        format_findings_report,
+        scan_staged_changes,
+    )
+except Exception as exc:  # pragma: no cover
+    sys.stderr.write(
+        f"\n[安全拦截] 无法加载 Pre-commit 安全扫描引擎：{exc}\n"
+        "已阻止本次 Commit，请检查 .githooks/security_scanner.py 是否完整。\n\n"
+    )
+    sys.exit(2)
+
+
+def main() -> int:
+    try:
+        findings = scan_staged_changes()
+    except ScannerError as exc:
+        sys.stderr.write(
+            f"\n[安全拦截] Pre-commit 安全扫描执行失败：{exc}\n"
+            "为防止敏感信息未经检查进入仓库，已阻止本次 Commit。\n\n"
+        )
+        return 2
+    except Exception as exc:
+        sys.stderr.write(
+            f"\n[安全拦截] Pre-commit 发生未知异常：{exc}\n"
+            "为防止敏感信息未经检查进入仓库，已阻止本次 Commit。\n\n"
+        )
+        return 2
+
+    if findings:
+        sys.stderr.write(format_findings_report("Commit 已阻止：暂存区包含敏感信息或敏感文件", findings))
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

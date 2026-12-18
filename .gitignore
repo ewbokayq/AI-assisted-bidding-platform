@@ -1,10 +1,27 @@
-# 真实环境配置。示例模板可以提交。
+# ==============================================================================
+# 1. 环境配置文件与备份（仅放行明确需要提交的脱敏配置模板）
+# ==============================================================================
 .env
 .env.*
-!.env.example
-!.env.*.example
+*.env
+*.env.*
+*.env.bak
+*.env.backup
+*.env.orig
+*.env.old
+*.env.save
+*.env.tmp
+*.env.swp
+!ai-bid-evaluation-system/backend/.env.example
+!ai-bid-evaluation-system/backend/.env.development.example
+!ai-bid-evaluation-system/backend/.env.production.example
+!ai-bid-evaluation-system/frontend/.env.example
+!apps/app-a/.env.example
+!apps/app-b/.env.example
 
-# Python
+# ==============================================================================
+# 2. Python 环境与构建产物
+# ==============================================================================
 __pycache__/
 *.pyc
 *.pyo
@@ -19,34 +36,76 @@ env/
 .coverage
 htmlcov/
 
-# Node / 前端构建
+# ==============================================================================
+# 3. Node / 前端构建产物
+# ==============================================================================
 node_modules/
 dist/
 .vite/
 
-# IDE 与系统文件
+# ==============================================================================
+# 4. IDE 与系统文件
+# ==============================================================================
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
+*.swp
+*.swo
 
-# 日志、缓存、临时文件
+# ==============================================================================
+# 5. 日志、缓存、临时与备份目录（避免误伤 src/app 等合法源码子目录）
+# ==============================================================================
 logs/
 *.log
 .cache/
 **/.cache/
+cache/
+**/cache/
 temp/
 tmp/
 preview_cache/
+backups/
+**/backups/
+backup/
+**/backup/
+/data/
+ai-bid-evaluation-system/data/
+ai-bid-evaluation-system/backend/data/
+/storage/
+ai-bid-evaluation-system/backend/storage/
+/runtime/
+ai-bid-evaluation-system/backend/runtime/
 
-# 同事独立应用的本地数据。每个应用使用自己的目录，不放入仓库。
+# ==============================================================================
+# 6. 同事独立应用（apps/app-a、apps/app-b）的本地数据与运行产物
+# ==============================================================================
 apps/*/data/
 apps/*/uploads/
+apps/*/cache/
+apps/*/backups/
+apps/*/backup/
+apps/*/logs/
+apps/*/exports/
+apps/*/reports/
+apps/*/run_artifacts/
+apps/*/parsed_results/
+apps/*/chroma_db/
+apps/*/vector_store/
+apps/*/faiss_index/
+apps/*/preview_cache/
+apps/*/storage/
+apps/*/runtime/
+apps/*/temp/
+apps/*/tmp/
 apps/*/.env
 apps/*/.env.*
-!apps/*/.env.example
+!apps/app-a/.env.example
+!apps/app-b/.env.example
 
-# 运行数据。这些目录由程序在运行环境中创建，不能进入仓库。
+# ==============================================================================
+# 7. 主系统业务运行目录（程序在运行环境中创建，不能进入仓库）
+# ==============================================================================
 uploads/
 parsed_results/
 chroma_db/
@@ -63,16 +122,70 @@ hf_cache/
 **/model_cache/
 **/checkpoints/
 
-# 数据库文件与备份。不忽略今后可能提交的结构迁移脚本。
+# ==============================================================================
+# 8. 数据库文件、SQLite 附属文件、数据库备份与 SQL 数据导出
+#    保留正常数据库结构迁移脚本（如 migrations/**/*.sql、*migration*.sql）
+# ==============================================================================
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 *.dump
+*.mysqldump
 *.bak
 *.sql.gz
+*.sql.bz2
+*.sql.xz
+*.sql.zip
+*.sql.tar.gz
 *backup*.sql
+*dump*.sql
+*export*.sql
+*data*.sql
+*prod*.sql
+*snapshot*.sql
+!**/migrations/**/*.sql
+!*migration*.sql
 
-# 模型权重与其他大体积运行产物
+# ==============================================================================
+# 9. 招投标业务文档与压缩包（不全局忽略 JSON、Markdown、前端图片/字体资源）
+# ==============================================================================
+*.pdf
+*.doc
+*.docx
+*.wps
+*.rtf
+*.xls
+*.xlsx
+*.xlsm
+*.xlsb
+*.et
+*.ppt
+*.pptx
+*.dps
+*.csv
+*.tsv
+*.zip
+*.rar
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.tar.bz2
+*.tar.xz
+*.gz
+
+# ==============================================================================
+# 10. 模型权重与其他大体积运行产物
+# ==============================================================================
 *.safetensors
 *.gguf
 *.onnx
@@ -80,14 +193,38 @@ hf_cache/
 *.pth
 *.ckpt
 
-# 私钥、证书和凭据
+# ==============================================================================
+# 11. 私钥、证书与凭据文件
+# ==============================================================================
 *.pem
 *.key
 *.p12
 *.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+*.der
+*.kdbx
+*.token
+*.secret
 id_rsa
-id_rsa.pub
+id_rsa.*
 id_ed25519
-id_ed25519.pub
+id_ed25519.*
+id_dsa
+id_dsa.*
+id_ecdsa
+id_ecdsa.*
 credentials.json
 secrets.json
+*credential*.json
+*credential*.yaml
+*credential*.yml
+*secret*.json
+*secret*.yaml
+*secret*.yml
+service-account*.json
+.netrc
+.pypirc
+.npmrc.local

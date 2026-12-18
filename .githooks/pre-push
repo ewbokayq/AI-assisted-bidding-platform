@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""仓库级 Pre-push 安全检查钩子。
+
+每次执行 git push（含 Cursor 内置推送）前自动校验：
+1. 推送目标是否为预期的正式公开 GitHub 仓库（禁止误推旧仓库）。
+2. 待推送历史是否存在多个无关根提交或偏离公开仓库基线（防引入旧 Private 仓库历史）。
+3. 本次待推送的全部新增提交及其历史对象（包含先提交后删除的敏感文件）。
+4. 扫描过程异常时采用失败即阻断策略，阻止未经检查的推送。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import List, Tuple
+
+HOOK_DIR = os.path.dirname(os.path.realpath(__file__))
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)
+
+try:
+    from security_scanner import (  # noqa: E402
+        ScannerError,
+        check_history_integrity,
+        collect_commits_to_push,
+        format_findings_report,
+        scan_commit_objects,
+        validate_push_target,
+    )
+except Exception as exc:  # pragma: no cover
+    sys.stderr.write(
+        f"\n[安全拦截] 无法加载 Pre-push 安全扫描引擎：{exc}\n"
+        "已阻止本次 Push，请检查 .githooks/security_scanner.py 是否完整。\n\n"
+    )
+    sys.exit(2)
+
+
+def _read_ref_updates() -> List[Tuple[str, str, str, str]]:
+    updates: List[Tuple[str, str, str, str]] = []
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 4:
+            raise ScannerError(f"无法解析 git pre-push 输入行：{line}")
+        updates.append((parts[0], parts[1], parts[2], parts[3]))
+    return updates
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        sys.stderr.write(
+            "\n[安全拦截] Pre-push 缺少必要的远端参数（remote_name / remote_url），已阻止推送。\n\n"
+        )
+        return 2
+
+    remote_name = sys.argv[1]
+    remote_url = sys.argv[2]
+
+    try:
+        # 1. 校验推送目标
+        allowed, err_msg, is_official_repo = validate_push_target(remote_name, remote_url)
+        if not allowed:
+            sys.stderr.write(
+                "\n" + "=" * 72 + "\n"
+                "[安全拦截] Push 已阻止：推送目标仓库校验未通过\n"
+                "=" * 72 + "\n"
+                f"原因：{err_msg}\n"
+                "请先执行 `git remote -v` 核实当前仓库的推送地址。\n"
+                + "=" * 72 + "\n\n"
+            )
+            return 1
+
+        # 2. 解析本次准备推送的全部引用更新
+        ref_updates = _read_ref_updates()
+        if not ref_updates:
+            return 0
+
+        # 3. 检查是否意外引入旧 Private 仓库或无关提交历史
+        history_errors = check_history_integrity(
+            ref_updates,
+            is_official_repo=is_official_repo,
+        )
+        if history_errors:
+            sys.stderr.write(
+                "\n" + "=" * 72 + "\n"
+                "[安全拦截] Push 已阻止：提交历史基线校验未通过\n"
+                "=" * 72 + "\n"
+            )
+            for idx, msg in enumerate(history_errors, start=1):
+                sys.stderr.write(f"  {idx}. {msg}\n")
+            sys.stderr.write(
+                "\n请确认未合并、同步或引入旧 Private 仓库的历史记录。\n"
+                + "=" * 72 + "\n\n"
+            )
+            return 1
+
+        # 4. 收集本次准备推送的全部新增提交（处理首次推送、新分支、多分支、合并提交）
+        commits = collect_commits_to_push(remote_name, ref_updates)
+        if not commits:
+            return 0
+
+        # 5. 逐提交扫描全部变更文件及历史对象（含后续已删除的敏感文件）
+        findings = scan_commit_objects(commits)
+        if findings:
+            sys.stderr.write(
+                format_findings_report(
+                    f"Push 已阻止：在待推送的 {len(commits)} 个新增提交历史中发现敏感信息或敏感文件",
+                    findings,
+                )
+            )
+            return 1
+
+    except ScannerError as exc:
+        sys.stderr.write(
+            f"\n[安全拦截] Pre-push 安全扫描执行失败：{exc}\n"
+            "为防止未经检查的提交被公开推送，已阻止本次 Push。\n\n"
+        )
+        return 2
+    except Exception as exc:
+        sys.stderr.write(
+            f"\n[安全拦截] Pre-push 发生未知异常：{exc}\n"
+            "为防止未经检查的提交被公开推送，已阻止本次 Push。\n\n"
+        )
+        return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
