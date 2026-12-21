@@ -260,8 +260,10 @@ IPV4_RE = re.compile(
     r"(?<![0-9A-Za-z.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z.])"
 )
 
-# 键值对形式的敏感配置赋值（支持引号内包含 #、;、! 等特殊字符的密码/密钥）
-_ASSIGN_VAL_RE = r'(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^"\'\s#;,)}\]]+))'
+# 键值对形式的敏感配置赋值（支持引号内包含 #、;、!、() 等特殊字符的密码/密钥，
+# 同时兼容 JSON 带引号键名与 Python/TS 类型注解写法如 `DB_PASSWORD: str = "..."`）
+_KEY_SEP_RE = r'(?:["\']?\s*:\s*[A-Za-z0-9_\[\]., |]+\s*=\s*|["\']?\s*[:=]\s*)'
+_ASSIGN_VAL_RE = r'(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^"\'\s#;,}\]]+))'
 
 API_KEY_ASSIGN_RE = re.compile(
     r"(?i)\b("
@@ -269,27 +271,60 @@ API_KEY_ASSIGN_RE = re.compile(
     r"EMBEDDING_API_KEY|RERANKER_API_KEY|MINERU_API_KEY|"
     r"OPENAI_API_KEY|DASHSCOPE_API_KEY|ANTHROPIC_API_KEY|"
     r"API_KEY|APP_KEY|APPKEY|SECRET_KEY|ACCESS_KEY|ACCESS_SECRET"
-    r")\b\s*[:=]\s*" + _ASSIGN_VAL_RE
+    r")\b" + _KEY_SEP_RE + _ASSIGN_VAL_RE
 )
 
 DB_PASSWORD_ASSIGN_RE = re.compile(
     r"(?i)\b("
     r"DB_PASSWORD|MYSQL_PASSWORD|MYSQL_ROOT_PASSWORD|"
     r"POSTGRES_PASSWORD|PGPASSWORD|REDIS_PASSWORD|DATABASE_PASSWORD"
-    r")\b\s*[:=]\s*" + _ASSIGN_VAL_RE
+    r")\b" + _KEY_SEP_RE + _ASSIGN_VAL_RE
 )
 
 TOKEN_ASSIGN_RE = re.compile(
     r"(?i)\b("
     r"AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|BEARER_TOKEN|JWT_SECRET|PRIVATE_TOKEN"
-    r")\b\s*[:=]\s*" + _ASSIGN_VAL_RE
+    r")\b" + _KEY_SEP_RE + _ASSIGN_VAL_RE
 )
 
 MODEL_URL_ASSIGN_RE = re.compile(
     r"(?i)\b("
     r"INTRANET_LLM_API_URL|DEEPSEEK4_API_URL|QWEN35_27B_API_URL|"
     r"EMBEDDING_API_URL|RERANKER_API_URL|MINERU_API_URL"
-    r")\b\s*[:=]\s*" + _ASSIGN_VAL_RE
+    r")\b" + _KEY_SEP_RE + _ASSIGN_VAL_RE
+)
+
+# 视为编程语言源码的扩展名（仅在源码文件的未加引号赋值中识别代码表达式）
+SOURCE_CODE_EXTS: Set[str] = {
+    ".py",
+    ".pyi",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".vue",
+    ".svelte",
+    ".java",
+    ".kt",
+    ".go",
+    ".rs",
+    ".rb",
+    ".php",
+    ".cs",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".swift",
+    ".scala",
+}
+
+# 源码文件中未加引号的合法标识符、属性访问或函数调用表达式
+_CODE_EXPR_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\([^()]*\))?|"
+    r"[A-Za-z_][A-Za-z0-9_.]*\([^()]*)$"
 )
 
 # 个人电脑及公司服务器绝对路径（拼接前缀避免扫描器自身命中）
@@ -375,8 +410,26 @@ def normalize_rel_path(path: str) -> str:
     return p.lstrip("/")
 
 
-def _is_placeholder_value(raw: str) -> bool:
-    """判断配置值是否为安全占位符、环境变量引用或普通代码表达式。"""
+def _is_source_code_path(norm_path: str) -> bool:
+    _, ext = posixpath.splitext(posixpath.basename(norm_path).lower())
+    return ext in SOURCE_CODE_EXTS
+
+
+def _extract_assign_value(m: re.Match) -> Tuple[str, bool]:
+    """从赋值正则匹配中提取 (value, is_quoted)。"""
+    if m.group(2) is not None:
+        return m.group(2), True
+    if m.group(3) is not None:
+        return m.group(3), True
+    val = m.group(4) or ""
+    # 去除函数调用外层多余的右括号，保留密码/表达式内部成对括号
+    while val.endswith(")") and val.count(")") > val.count("("):
+        val = val[:-1]
+    return val, False
+
+
+def _is_placeholder_value(raw: str, *, allow_code_expr: bool = False) -> bool:
+    """判断配置值是否为安全占位符、环境变量引用或源码中的未加引号代码表达式。"""
     val = raw.strip().strip("\"'`")
     if not val:
         return True
@@ -387,12 +440,14 @@ def _is_placeholder_value(raw: str) -> bool:
         return True
     if val.startswith(("${", "$", "%{", "{{", "{", "<", "[")) and val.endswith(("}", ">", "]")):
         return True
+    if val.startswith("$") and re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", val):
+        return True
     if set(val) <= {"*", "x", "X", ".", "-", "_"}:
         return True
-    # 排除明显的 Python / JS 代码表达式而非字面密钥
-    if "(" in val or val.startswith(("os.", "settings.", "config.", "env.", "process.env", "self.")):
-        return True
     if val in {"True", "False", "true", "false", "None", "null", "undefined"}:
+        return True
+    # 仅在编程语言源码的未加引号赋值中放行合法代码表达式（禁止将含括号的字面密码误判为代码）
+    if allow_code_expr and _CODE_EXPR_RE.fullmatch(val):
         return True
     return False
 
@@ -440,9 +495,13 @@ def _is_real_env_file(norm_path: str) -> bool:
     base = posixpath.basename(norm_path).lower()
     if _is_env_template_path(norm_path):
         return False
-    if base == ".env" or base.startswith(".env.") or base.endswith(".env"):
+    if (
+        base == ".env"
+        or base.startswith((".env.", ".env~", ".env-", ".env_"))
+        or base.endswith((".env", ".env~"))
+    ):
         return True
-    if ".env." in base:
+    if any(marker in base for marker in (".env.", ".env~", ".env-", ".env_")):
         return True
     return False
 
@@ -597,11 +656,75 @@ def check_file_path(path: str, commit: str = "") -> List[Finding]:
     return findings
 
 
-def _is_binary_bytes(data: bytes) -> bool:
+def _looks_like_text(text: str) -> bool:
+    sample = text[:2000]
+    if not sample:
+        return True
+    ctrl_count = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\r\n\t")
+    return (ctrl_count / len(sample)) < 0.02
+
+
+def _decode_text_bytes(data: bytes) -> Optional[str]:
+    """将文本字节流解码为字符串，支持 UTF-8、UTF-16（含/不含 BOM）与 UTF-32；真实二进制返回 None。"""
     if not data:
-        return False
+        return ""
+
+    # 1. UTF-8 BOM
+    if data.startswith(b"\xef\xbb\xbf"):
+        if b"\x00" not in data[:8192]:
+            return data.decode("utf-8-sig", errors="replace")
+
+    # 2. UTF-32 BOM（需先于 UTF-16 BOM 判断，因 FF FE 00 00 与 UTF-16 LE BOM 前缀相同）
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            text = data.decode("utf-32")
+            if _looks_like_text(text):
+                return text
+        except UnicodeDecodeError:
+            pass
+
+    # 3. UTF-16 LE / BE BOM
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = data.decode("utf-16")
+            if _looks_like_text(text):
+                return text
+        except UnicodeDecodeError:
+            text = data.decode("utf-16", errors="replace")
+            if _looks_like_text(text):
+                return text
+
     sample = data[:8192]
-    return b"\x00" in sample
+
+    # 4. 无 NUL 字节：常规 UTF-8 / ASCII 文本
+    if b"\x00" not in sample:
+        return data.decode("utf-8", errors="replace")
+
+    # 5. 无 BOM 的 UTF-16 LE / BE 启发式识别
+    if len(data) >= 4 and len(data) % 2 == 0:
+        even_len = len(sample) - (len(sample) % 2)
+        pairs = even_len // 2
+        if pairs >= 2:
+            even_nulls = sample[0:even_len:2].count(0)
+            odd_nulls = sample[1:even_len:2].count(0)
+            candidate_enc: Optional[str] = None
+            if odd_nulls >= 2 and (odd_nulls / pairs) >= 0.15 and (even_nulls / pairs) <= 0.02:
+                candidate_enc = "utf-16-le"
+            elif even_nulls >= 2 and (even_nulls / pairs) >= 0.15 and (odd_nulls / pairs) <= 0.02:
+                candidate_enc = "utf-16-be"
+            if candidate_enc is not None:
+                try:
+                    text = data.decode(candidate_enc)
+                    if _looks_like_text(text):
+                        return text
+                except UnicodeDecodeError:
+                    pass
+
+    return None
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    return _decode_text_bytes(data) is None
 
 
 def _scan_env_template_content(norm_path: str, text: str, commit: str) -> List[Finding]:
@@ -699,10 +822,11 @@ def scan_file_content(path: str, content: bytes, commit: str = "") -> List[Findi
     if findings:
         return findings
 
-    if _is_binary_bytes(content):
+    text = _decode_text_bytes(content)
+    if text is None:
         return findings
 
-    text = content.decode("utf-8", errors="replace")
+    is_source_code = _is_source_code_path(norm)
 
     # 针对 .env.example 模板执行严格模板校验
     if _is_env_template_path(norm):
@@ -820,11 +944,9 @@ def scan_file_content(path: str, content: bytes, commit: str = "") -> List[Findi
         # 6. 通用 API Key 赋值
         for m in API_KEY_ASSIGN_RE.finditer(line):
             var_name = m.group(1)
-            val = m.group(2) or m.group(3) or m.group(4) or ""
-            if len(val) >= 8 and not _is_placeholder_value(val):
-                # 排除普通标识符映射（如全大写环境变量名常量）
-                if re.fullmatch(r"[A-Z][A-Z0-9_]{3,}", val):
-                    continue
+            val, is_quoted = _extract_assign_value(m)
+            allow_code_expr = is_source_code and not is_quoted
+            if len(val) >= 8 and not _is_placeholder_value(val, allow_code_expr=allow_code_expr):
                 findings.append(
                     Finding(
                         path=norm,
@@ -839,10 +961,9 @@ def scan_file_content(path: str, content: bytes, commit: str = "") -> List[Findi
         # 7. 数据库密码赋值
         for m in DB_PASSWORD_ASSIGN_RE.finditer(line):
             var_name = m.group(1)
-            val = m.group(2) or m.group(3) or m.group(4) or ""
-            if len(val) >= 4 and not _is_placeholder_value(val):
-                if re.fullmatch(r"[A-Z][A-Z0-9_]{3,}", val):
-                    continue
+            val, is_quoted = _extract_assign_value(m)
+            allow_code_expr = is_source_code and not is_quoted
+            if len(val) >= 4 and not _is_placeholder_value(val, allow_code_expr=allow_code_expr):
                 findings.append(
                     Finding(
                         path=norm,
@@ -857,10 +978,9 @@ def scan_file_content(path: str, content: bytes, commit: str = "") -> List[Findi
         # 8. Token 赋值
         for m in TOKEN_ASSIGN_RE.finditer(line):
             var_name = m.group(1)
-            val = m.group(2) or m.group(3) or m.group(4) or ""
-            if len(val) >= 12 and not _is_placeholder_value(val):
-                if re.fullmatch(r"[A-Z][A-Z0-9_]{3,}", val):
-                    continue
+            val, is_quoted = _extract_assign_value(m)
+            allow_code_expr = is_source_code and not is_quoted
+            if len(val) >= 12 and not _is_placeholder_value(val, allow_code_expr=allow_code_expr):
                 findings.append(
                     Finding(
                         path=norm,
@@ -875,8 +995,11 @@ def scan_file_content(path: str, content: bytes, commit: str = "") -> List[Findi
         # 9. 模型接口地址变量赋值
         for m in MODEL_URL_ASSIGN_RE.finditer(line):
             var_name = m.group(1)
-            val = m.group(2) or m.group(3) or m.group(4) or ""
-            if val.lower().startswith(("http://", "https://")) and not _is_placeholder_value(val):
+            val, is_quoted = _extract_assign_value(m)
+            allow_code_expr = is_source_code and not is_quoted
+            if val.lower().startswith(("http://", "https://")) and not _is_placeholder_value(
+                val, allow_code_expr=allow_code_expr
+            ):
                 parts = urlsplit(val)
                 if (parts.hostname or "").lower() not in {"localhost", "127.0.0.1", "0.0.0.0"}:
                     findings.append(
