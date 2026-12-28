@@ -4,6 +4,7 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from app.models.document_chunk import DocumentChunk
+from app.services.chunk_versions import chunk_filter
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.score_item import ScoreItem
 from app.models.uploaded_file import UploadedFile
@@ -52,12 +53,20 @@ class EvidenceSearchService:
         if not bid_files:
             raise ValueError("请先上传投标文件")
 
-        chunks = self._get_bid_chunks(db, project_id, bid_files)
-        if not chunks:
-            raise ValueError("请先为投标文件生成切片")
+        grouped = {}
+        for item in score_items:
+            grouped.setdefault(item.selection_hash, []).append(item)
+        candidates = []
+        for selection_hash, items in grouped.items():
+            chunks = self._get_bid_chunks(db, project_id, bid_files, selection_hash)
+            if not chunks:
+                raise ValueError("请先为投标文件生成切片")
+            candidates.extend(self._build_candidates(items, chunks))
 
-        db.query(EvidenceCandidate).filter(EvidenceCandidate.project_id == project_id).delete()
-        candidates = self._build_candidates(score_items, chunks)
+        db.query(EvidenceCandidate).filter(
+            EvidenceCandidate.project_id == project_id,
+            EvidenceCandidate.score_item_id.in_([item.id for item in score_items]),
+        ).delete(synchronize_session=False)
         for candidate in candidates:
             db.add(candidate)
         db.commit()
@@ -74,7 +83,7 @@ class EvidenceSearchService:
         if not bid_files:
             raise ValueError("请先上传投标文件")
 
-        chunks = self._get_bid_chunks(db, score_item.project_id, bid_files)
+        chunks = self._get_bid_chunks(db, score_item.project_id, bid_files, score_item.selection_hash)
         if not chunks:
             raise ValueError("请先为投标文件生成切片")
 
@@ -87,11 +96,11 @@ class EvidenceSearchService:
             db.refresh(candidate)
         return candidates
 
-    def _get_bid_chunks(self, db: Session, project_id: int, bid_files: list[UploadedFile]) -> list[DocumentChunk]:
+    def _get_bid_chunks(self, db: Session, project_id: int, bid_files: list[UploadedFile], selection_hash=None) -> list[DocumentChunk]:
         bid_file_ids = [item.id for item in bid_files]
         return (
             db.query(DocumentChunk)
-            .filter(DocumentChunk.project_id == project_id, DocumentChunk.file_id.in_(bid_file_ids))
+            .filter(DocumentChunk.project_id == project_id, chunk_filter(db, bid_file_ids, selection_hash))
             .order_by(DocumentChunk.file_id.asc(), DocumentChunk.chunk_index.asc())
             .all()
         )
@@ -112,6 +121,8 @@ class EvidenceSearchService:
                     EvidenceCandidate(
                         project_id=score_item.project_id,
                         score_item_id=score_item.id,
+                        selection_hash=score_item.selection_hash,
+                        evaluation_task_id=score_item.evaluation_task_id,
                         bid_file_id=chunk.file_id,
                         chunk_id=chunk.id,
                         chunk_title_path=chunk.title_path,

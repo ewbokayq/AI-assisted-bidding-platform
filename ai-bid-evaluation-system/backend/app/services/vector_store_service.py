@@ -153,26 +153,17 @@ class VectorStoreService:
         return deleted
 
     def delete_by_file_id(self, project_id: int, file_id: int) -> int:
-        try:
-            collection = self.get_collection(project_id)
-        except Exception:
-            return 0
-        try:
-            if collection.count() == 0:
-                return 0
+        client = self._client()
+        removed = 0
+        for item in client.list_collections():
+            name = getattr(item, "name", None) or str(item)
+            if not name.startswith(f"project_{project_id}_bid_chunks"):
+                continue
+            collection = client.get_collection(name=name)
             before = collection.count()
             collection.delete(where={"file_id": file_id})
-            after = collection.count()
-            return max(0, before - after)
-        except Exception as exc:
-            logger = __import__("logging").getLogger(__name__)
-            logger.warning(
-                "Chroma 按 file_id 删除向量失败（将忽略）：project_id=%s file_id=%s error=%s",
-                project_id,
-                file_id,
-                exc,
-            )
-            return 0
+            removed += max(0, before - collection.count())
+        return removed
 
     def search(
         self,

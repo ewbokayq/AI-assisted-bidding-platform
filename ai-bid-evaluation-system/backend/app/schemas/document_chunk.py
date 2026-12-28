@@ -7,6 +7,7 @@ class DocumentChunkOut(BaseModel):
     id: int
     project_id: int
     file_id: int
+    version_key: str | None = None
     chunk_index: int
     title: str
     title_path: str

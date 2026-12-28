@@ -9,6 +9,18 @@ from app.core import database as legacy
 
 logger = logging.getLogger(__name__)
 LOCK_NAME = "ai_bid_schema_migrations_v1"
+
+
+def ensure_chunk_version():
+    """Existing chunks stay readable as the unversioned legacy set."""
+    table = "document_chunks"
+    with engine.begin() as conn:
+        if "version_key" not in {c["name"] for c in inspect(conn).get_columns(table)}:
+            conn.execute(text("ALTER TABLE document_chunks ADD COLUMN version_key VARCHAR(64) NULL"))
+        if "ix_document_chunks_version_key" not in {i["name"] for i in inspect(conn).get_indexes(table)}:
+            conn.execute(text("CREATE INDEX ix_document_chunks_version_key ON document_chunks (version_key)"))
+
+
 MIGRATIONS = (
     legacy.ensure_uploaded_files_parse_status_column,
     legacy.ensure_evaluation_task_file_columns,
@@ -19,6 +31,7 @@ MIGRATIONS = (
     legacy.ensure_document_chunks_embedding_columns,
     legacy.ensure_document_chunks_outline_columns,
     legacy.ensure_document_chunks_content_columns,
+    ensure_chunk_version,
     legacy.ensure_document_outline_profiles_columns,
     legacy.ensure_chunk_strategy_confirmations_columns,
     legacy.ensure_evaluation_history_runs_longtext_columns,
@@ -41,6 +54,8 @@ def verify_schema() -> None:
         missing = {column.name for column in table.columns} - actual
         if missing:
             raise RuntimeError(f"数据库迁移后 {table.name} 缺少字段: {', '.join(sorted(missing))}")
+    if "ix_document_chunks_version_key" not in {i["name"] for i in inspector.get_indexes("document_chunks")}:
+        raise RuntimeError("数据库迁移后缺少切片版本索引")
     indexes = {index["name"] for index in inspector.get_indexes("score_items")}
     if "ix_score_items_is_archived" not in indexes:
         raise RuntimeError("数据库迁移后缺少索引 score_items.ix_score_items_is_archived")

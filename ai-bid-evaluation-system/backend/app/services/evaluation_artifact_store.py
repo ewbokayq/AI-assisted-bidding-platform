@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import shutil
+from uuid import uuid4
 from pathlib import Path
 from typing import Any
 
@@ -65,9 +66,9 @@ class EvaluationArtifactStore:
         subdir: str | None = None,
     ) -> EvaluationRunArtifact:
         root = self.ensure_run_root(history_run.project_id, history_run.run_instance_id or "")
-        folder = root / (subdir or step_key)
+        folder = root / (subdir or step_key) / uuid4().hex
         folder.mkdir(parents=True, exist_ok=True)
-        filename = f"{name}.json" if not name.endswith(".json") else name
+        filename = f"{artifact_type}-{name}.json" if not name.endswith(".json") else name
         abs_path = folder / filename
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         data = text.encode("utf-8")
@@ -98,14 +99,16 @@ class EvaluationArtifactStore:
         subdir: str | None = None,
     ) -> EvaluationRunArtifact:
         root = self.ensure_run_root(history_run.project_id, history_run.run_instance_id or "")
-        folder = root / (subdir or step_key)
+        folder = root / (subdir or step_key) / uuid4().hex
         folder.mkdir(parents=True, exist_ok=True)
         filename = f"{name}.jsonl" if not name.endswith(".jsonl") else name
         abs_path = folder / filename
-        lines = [json.dumps(row, ensure_ascii=False) for row in rows]
-        text = "\n".join(lines) + ("\n" if lines else "")
-        data = text.encode("utf-8")
-        abs_path.write_bytes(data)
+        digest = hashlib.sha256()
+        with abs_path.open("wb") as stream:
+            for row in rows:
+                data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                digest.update(data)
+                stream.write(data)
         rel = str(abs_path.relative_to(settings.artifact_root_path)).replace("\\", "/")
         return self._upsert_artifact(
             db,
@@ -114,8 +117,8 @@ class EvaluationArtifactStore:
             artifact_type=artifact_type,
             name=name,
             rel_path=rel,
-            content_hash=self._sha256_bytes(data),
-            byte_size=len(data),
+            content_hash=digest.hexdigest(),
+            byte_size=abs_path.stat().st_size,
             meta={**(meta or {}), "row_count": len(rows)},
         )
 
@@ -134,9 +137,7 @@ class EvaluationArtifactStore:
         if not source_dir or not Path(source_dir).exists():
             return None
         root = self.ensure_run_root(history_run.project_id, history_run.run_instance_id or "")
-        dest = root / dest_subdir
-        if dest.exists():
-            shutil.rmtree(dest)
+        dest = root / dest_subdir / uuid4().hex
         shutil.copytree(source_dir, dest)
         # Hash a small manifest of files rather than full body for speed.
         file_list = sorted(str(p.relative_to(dest)).replace("\\", "/") for p in dest.rglob("*") if p.is_file())
@@ -172,7 +173,7 @@ class EvaluationArtifactStore:
         if not src or not src.is_file():
             return None
         root = self.ensure_run_root(history_run.project_id, history_run.run_instance_id or "")
-        dest_dir = root / dest_subdir
+        dest_dir = root / dest_subdir / uuid4().hex
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / src.name
         shutil.copy2(src, dest)
@@ -236,6 +237,25 @@ class EvaluationArtifactStore:
         db.flush()
         return row
 
+    def inherit_upstream(self, db, run, parent_id, steps):
+        """Reference immutable files from completed steps without duplicating their contents."""
+        keys = [step["key"] for step in steps if step.get("status") == "success"]
+        if not parent_id or not keys:
+            return
+        parents = db.query(EvaluationRunArtifact).join(EvaluationHistoryRun).filter(
+            EvaluationRunArtifact.history_run_id == parent_id,
+            EvaluationHistoryRun.project_id == run.project_id,
+            EvaluationHistoryRun.selection_hash == run.selection_hash,
+            EvaluationRunArtifact.step_key.in_(keys),
+        )
+        for item in parents:
+            db.add(EvaluationRunArtifact(
+                project_id=run.project_id, history_run_id=run.id, run_instance_id=run.run_instance_id,
+                step_key=item.step_key, artifact_type=item.artifact_type, name=item.name,
+                rel_path=item.rel_path, content_hash=item.content_hash,
+                byte_size=item.byte_size, meta_json=item.meta_json,
+            ))
+
     def list_artifacts(
         self,
         db: Session,
@@ -277,9 +297,15 @@ class EvaluationArtifactStore:
         offset: int = 0,
         limit: int = 50,
     ) -> dict:
-        all_rows = self.read_jsonl_all(artifact)
-        total = len(all_rows)
-        rows = all_rows[offset : offset + limit]
+        total = 0
+        rows = []
+        with self.resolve_rel_path(artifact.rel_path).open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                if offset <= total < offset + limit:
+                    rows.append(json.loads(line))
+                total += 1
         return {"total": total, "offset": offset, "limit": limit, "items": rows}
 
 

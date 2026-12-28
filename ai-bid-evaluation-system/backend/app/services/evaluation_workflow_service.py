@@ -5,7 +5,6 @@ import threading
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -15,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.workflow.lifecycle import ACTIVE, TERMINAL, LeaseLost, cancel_active, next_attempt
 from app.core.database import SessionLocal
 from app.models.ai_score_result import AIScoreResult
 from app.models.chunk_strategy_confirmation import ChunkStrategyConfirmation
@@ -29,6 +29,7 @@ from app.models.score_item import ScoreItem
 from app.models.uploaded_file import UploadedFile
 from app.services.ai_scoring_service import ai_scoring_service
 from app.services.chunk_service import chunk_service
+from app.services.chunk_versions import fingerprint, pin_chunks, index_scope
 from app.services.chunk_strategy_service import chunk_strategy_service
 from app.services.document_outline_service import document_outline_service
 from app.services.document_parse_service import document_parse_service
@@ -76,9 +77,9 @@ class WorkflowContext:
     bid_file_ids: list[int]
     selection_hash: str = ""
     evaluation_task_id: int = 0
-    # Persisted task model snapshot; must be re-bound inside ThreadPool workers
-    # because contextvars do not cross ThreadPoolExecutor threads.
+    # Each isolated step re-binds this frozen model selection.
     model_selection: dict | None = None
+    claim: tuple[int, str] | None = None
 
 
 class WorkflowStepError(ValueError):
@@ -102,7 +103,6 @@ PIPELINE_STEP_KEYS = {
 STALE_TASK_MESSAGE = "任务长时间无进度，已自动标记失败，请重新执行。"
 HEARTBEAT_TASK_MESSAGE = "任务长时间无心跳，已自动标记失败，请重新执行。"
 RESTART_INTERRUPTED_MESSAGE = "服务重启导致任务中断，需要重新执行。"
-HEARTBEAT_INTERVAL_SECONDS = 60
 NOT_STARTED_MESSAGE = "当前文件组合尚未执行AI评标"
 COMPLETED_RERUN_HINT = "当前文件组合已完成AI评标。如需重跑，请点击重新全部执行。"
 COMPLETED_ALREADY_MESSAGE = "当前文件组合已完成评标，如需重新执行请点击重新全部执行。"
@@ -206,7 +206,7 @@ class EvaluationWorkflowService:
 
         now = datetime.now()
         recovered = 0
-        for task in db.query(EvaluationTask).filter(EvaluationTask.status == "running").all():
+        for task in self._unmanaged_tasks(db).all():
             steps = self._load_steps(task)
             for step in steps:
                 if step["status"] == "running":
@@ -228,6 +228,15 @@ class EvaluationWorkflowService:
             )
         return recovered
 
+    @staticmethod
+    def _unmanaged_tasks(db):
+        # Legacy tasks only. Queued and running executions use the Run lease.
+        managed = db.query(EvaluationHistoryRun.id).filter(
+            EvaluationHistoryRun.source_evaluation_task_id == EvaluationTask.id,
+            EvaluationHistoryRun.status.in_(ACTIVE),
+        ).exists()
+        return db.query(EvaluationTask).filter(EvaluationTask.status == "running", ~managed)
+
     def recover_stale_running_tasks(self, db: Session, project_id: int | None = None) -> int:
         stale_timeout = settings.EVALUATION_TASK_STALE_TIMEOUT
         heartbeat_timeout = settings.EVALUATION_TASK_HEARTBEAT_TIMEOUT
@@ -235,7 +244,7 @@ class EvaluationWorkflowService:
             return 0
 
         now = datetime.now()
-        query = db.query(EvaluationTask).filter(EvaluationTask.status == "running")
+        query = self._unmanaged_tasks(db)
         if project_id is not None:
             query = query.filter(EvaluationTask.project_id == project_id)
         recovered = 0
@@ -296,45 +305,6 @@ class EvaluationWorkflowService:
                 except ValueError:
                     pass
         return task.update_time or task.create_time
-
-    def _touch_task_activity(self, task_id: int) -> None:
-        """Bump evaluation_tasks.update_time so stale recovery sees live long steps."""
-        if not task_id:
-            return
-        db = SessionLocal()
-        try:
-            task = db.query(EvaluationTask).filter(EvaluationTask.id == task_id).first()
-            if not task or task.status != "running":
-                return
-            task.update_time = datetime.now()
-            db.commit()
-        except Exception:
-            logger.exception("更新评标任务活动时间失败：task_id=%s", task_id)
-        finally:
-            db.close()
-
-    def _touch_task_heartbeat(self, task_id: int) -> None:
-        if settings.EVALUATION_TASK_HEARTBEAT_TIMEOUT is None or not task_id:
-            return
-        db = SessionLocal()
-        try:
-            task = db.query(EvaluationTask).filter(EvaluationTask.id == task_id).first()
-            if not task or task.status != "running":
-                return
-            context: dict = {}
-            if task.context_json:
-                try:
-                    context = json.loads(task.context_json)
-                except Exception:
-                    context = {}
-            context["last_heartbeat_at"] = datetime.now().isoformat()
-            task.context_json = json.dumps(context, ensure_ascii=False)
-            task.update_time = datetime.now()
-            db.commit()
-        except Exception:
-            logger.exception("更新评标任务心跳失败：task_id=%s", task_id)
-        finally:
-            db.close()
 
     def _task_contains_file_id(self, task: EvaluationTask, file_id: int) -> bool:
         tender_ids, bid_ids = self._read_selected_file_ids(task)
@@ -507,12 +477,12 @@ class EvaluationWorkflowService:
         if not tender_file_ids or not bid_file_ids:
             raise ValueError("请先选择招标文件和投标文件")
         selection_hash = self.compute_selection_hash(project_id, tender_file_ids, bid_file_ids)
-        run_key = self._running_key(project_id, selection_hash)
-        with _running_lock:
-            _running_projects.discard(run_key)
-        task = self.get_task_by_selection_hash(db, project_id, selection_hash)
+        task = db.query(EvaluationTask).filter(
+            EvaluationTask.project_id == project_id, EvaluationTask.selection_hash == selection_hash,
+        ).with_for_update().populate_existing().first()
         if not task:
             return
+        cancel_active(db, task)
         steps = self._load_steps(task)
         now = datetime.now().isoformat()
         for step in steps:
@@ -1269,11 +1239,10 @@ class EvaluationWorkflowService:
         is_resume = bool(resume or from_step_key) and not force
         operation = "resume" if is_resume else ("new_run_force" if force else "new_run")
         try:
-            project = db.query(Project).filter(Project.id == project_id).first()
+            # Serialize acceptance and display number allocation within a project.
+            project = db.query(Project).filter(Project.id == project_id).with_for_update().first()
             if not project:
                 raise ValueError("项目不存在")
-
-            self.recover_stale_running_tasks(db, project_id=project_id)
 
             resolved_tender = list(tender_file_ids or [])
             resolved_bid = list(bid_file_ids or [])
@@ -1309,6 +1278,10 @@ class EvaluationWorkflowService:
             task = self.get_task_by_selection_hash(db, project_id, selection_hash)
             if task and task.status == "running":
                 raise ValueError(RUNNING_MESSAGE)
+            if task and task.status == "awaiting_confirmation" and not is_resume:
+                if not force:
+                    raise ValueError("请先完成当前确认，或选择重新全部执行")
+                cancel_active(db, task)
 
             bound_fp = ""
             if task:
@@ -1413,25 +1386,16 @@ class EvaluationWorkflowService:
             effective_from_step = from_step_key
             # Full re-init only for explicit force / new-run model switch.
             # Resume must keep progress, chunk_modes, run_instance_id and bound models.
-            if effective_force or (task.status == "completed" and not is_resume):
+            new_attempt = task.status in TERMINAL
+            if new_attempt:
+                payload = next_attempt(self._load_task_context(task), keep_upstream=is_resume)
+                task.context_json = json.dumps(payload, ensure_ascii=False)
+            if effective_force or (new_attempt and not is_resume):
                 steps = self._default_steps()
                 effective_from_step = None
-                payload = self._load_task_context(task)
-                payload.pop("chunk_modes", None)
-                # Allow a new history snapshot after this re-run completes.
-                payload.pop("history_snapshot_at", None)
-                payload.pop("history_run_id", None)
-                payload.pop("ai_score_progress", None)
-                payload.pop("improvement_progress", None)
-                payload["run_instance_id"] = str(uuid.uuid4())
-                payload["run_started_at"] = datetime.now().isoformat()
-                task.context_json = json.dumps(payload, ensure_ascii=False) if payload else None
-                logger.info(
-                    "评标任务完整初始化：operation=%s task_id=%s new_run_instance_id=%s",
-                    operation,
-                    task.id,
-                    payload.get("run_instance_id"),
-                )
+                if not new_attempt:
+                    payload = next_attempt(self._load_task_context(task), keep_upstream=False)
+                    task.context_json = json.dumps(payload, ensure_ascii=False)
             elif effective_from_step:
                 steps = self._load_steps(task)
                 start_index = self._step_index(effective_from_step)
@@ -1495,8 +1459,7 @@ class EvaluationWorkflowService:
                     from_step_key,
                 )
             task.context_json = json.dumps(ctx_payload, ensure_ascii=False)
-            db.commit()
-            db.refresh(task)
+            db.flush()
 
             # Accept-time history/run record (visible immediately in history panel).
             from app.services.evaluation_history_service import evaluation_history_service
@@ -1509,16 +1472,10 @@ class EvaluationWorkflowService:
                 steps=self._load_steps(task),
                 status="queued",
             )
-            # Expose on task context for API serialize.
-            ctx_payload = self._load_task_context(task)
-            ctx_payload["history_run_id"] = history_run.id
-            task.context_json = json.dumps(ctx_payload, ensure_ascii=False)
-            db.commit()
+            # create_at_accept commits the task and the queue record together.
             db.refresh(task)
         except Exception:
-            if reserved_run_key and run_key:
-                with _running_lock:
-                    _running_projects.discard(run_key)
+            db.rollback()
             raise
         finally:
             # WorkerPool owns execution; release the accept-time reservation so
@@ -1528,37 +1485,8 @@ class EvaluationWorkflowService:
                     _running_projects.discard(run_key)
             db.close()
 
-        assert context is not None and task is not None
-        try:
-            from app.services.evaluation_worker_pool import evaluation_worker_pool
-
-            ctx = self._load_task_context(task)
-            history_run_id = ctx.get("history_run_id")
-            if history_run_id:
-                evaluation_worker_pool.enqueue_existing(int(history_run_id))
-            if not evaluation_worker_pool._started:
-                evaluation_worker_pool.start()
-        except Exception:
-            logger.exception(
-                "入队评标 Worker 失败，回退为进程内线程 project_id=%s task_id=%s",
-                project_id,
-                task.id,
-            )
-            thread = threading.Thread(
-                target=self._run_workflow_thread,
-                args=(
-                    project_id,
-                    context.tender_file_ids,
-                    context.bid_file_ids,
-                    effective_force,
-                    effective_from_step,
-                    selection_hash,
-                ),
-                daemon=True,
-            )
-            with _running_lock:
-                _running_projects.add(run_key)
-            thread.start()
+        # Polling is managed by application lifespan or the standalone worker.
+        # Never fall back to a second executor for an already committed job.
         return task
 
     def run_claimed_history_run(
@@ -1584,11 +1512,11 @@ class EvaluationWorkflowService:
             from app.services.evaluation_history_service import evaluation_history_service
 
             run = evaluation_history_service.get_run(db, project_id, history_run_id)
-            if run:
-                run.status = "running"
-                run.worker_id = worker_id
-                run.phase_message = run.phase_message or "正在执行"
-                db.commit()
+            if not run or run.status != "running" or not worker_id or run.worker_id != worker_id:
+                raise LeaseLost("执行权已失效")
+            from app.workflow.lifecycle import guard_commits
+            db.info["claim"] = (run.id, worker_id)
+            guard_commits(db, db.info["claim"])
 
             # Bind frozen models onto task before workflow if provided.
             task = self.get_task_by_selection_hash(db, project_id, selection_hash)
@@ -1608,51 +1536,6 @@ class EvaluationWorkflowService:
                 from_step_key=from_step_key,
                 selection_hash=selection_hash,
             )
-        finally:
-            db.close()
-            with _running_lock:
-                _running_projects.discard(run_key)
-
-    def _run_workflow_thread(
-        self,
-        project_id: int,
-        tender_file_ids: list[int],
-        bid_file_ids: list[int],
-        force: bool,
-        from_step_key: str | None,
-        selection_hash: str,
-    ) -> None:
-        run_key = self._running_key(project_id, selection_hash)
-        db = SessionLocal()
-        try:
-            self.run_workflow(
-                db,
-                project_id,
-                tender_file_ids=tender_file_ids,
-                bid_file_ids=bid_file_ids,
-                force=force,
-                from_step_key=from_step_key,
-                selection_hash=selection_hash,
-            )
-        except Exception:
-            logger.exception(
-                "一键评标线程异常退出：project_id=%s selection_hash=%s",
-                project_id,
-                selection_hash,
-            )
-            try:
-                self._fail_workflow_unexpected(
-                    db,
-                    project_id,
-                    selection_hash,
-                    "流程执行异常中断，请重新执行",
-                )
-            except Exception:
-                logger.exception(
-                    "标记一键评标失败状态时出错：project_id=%s selection_hash=%s",
-                    project_id,
-                    selection_hash,
-                )
         finally:
             db.close()
             with _running_lock:
@@ -1685,6 +1568,7 @@ class EvaluationWorkflowService:
             selection_hash=selection_hash,
             evaluation_task_id=task.id,
             model_selection=model_selection,
+            claim=db.info.get("claim"),
         )
         steps = self._load_steps(task)
         start_index = self._step_index(from_step_key) if from_step_key else 0
@@ -1703,8 +1587,6 @@ class EvaluationWorkflowService:
         )
 
         try:
-            # Parent-thread binding is helpful for any in-thread work, but each
-            # ThreadPool step must re-bind from context.model_selection.
             with use_model_selection(model_selection):
                 history_run_id = self._load_task_context(task).get("history_run_id")
                 for index, step in enumerate(steps):
@@ -1719,9 +1601,13 @@ class EvaluationWorkflowService:
                     self._raise_if_project_delete_cancelled(project_id, history_run_id)
 
                     self._mark_step_running(db, task, steps, index)
-                    self._touch_task_heartbeat(context.evaluation_task_id)
+                    # End the read transaction opened by refresh. MySQL repeatable
+                    # reads would otherwise hide commits made by the child process.
+                    db.rollback()
                     try:
                         payload = self._run_step_with_timeout(key, context)
+                    except LeaseLost:
+                        raise
                     except WorkflowPauseSignal as pause_exc:
                         self._mark_step_waiting_confirmation(db, task, steps, index, str(pause_exc), pause_exc.result)
                         return task
@@ -1768,10 +1654,17 @@ class EvaluationWorkflowService:
                             task.id,
                             getattr(history_run, "run_instance_id", None),
                         )
-                    self._sync_history_run(db, task, status=None)
+                    if not history_run or history_run.status == "running":
+                        self._sync_history_run(db, task, status=None)
                 except Exception:
                     logger.exception("写入评标历史失败 task_id=%s", task.id)
+                    db.rollback()
+                    self._sync_history_run(db, task, status=None)
+        except LeaseLost:
+            db.rollback()
+            raise
         except Exception as exc:
+            db.rollback()
             logger.exception("一键评标失败：project_id=%s", project_id)
             error_detail = getattr(exc, "error_detail", None)
             self._fail_workflow(db, task, steps, str(exc), error_detail=error_detail)
@@ -1819,6 +1712,19 @@ class EvaluationWorkflowService:
         )
 
     def _run_step_with_timeout(self, step_key: str, context: WorkflowContext) -> str | dict:
+        from app.workflow.runner import execute
+
+        timeout = settings.evaluation_step_timeouts.get(step_key)
+        if context.claim:
+            return execute(step_key, context, timeout)
+        # In-process callers without a persisted run cannot publish workflow results.
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            return executor.submit(self.execute_step, step_key, context).result(timeout=timeout)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def execute_step(self, step_key: str, context: WorkflowContext) -> str | dict:
         handlers = {
             "parse_files": self._step_parse_files,
             "recognize_outline": self._step_recognize_outline,
@@ -1831,87 +1737,13 @@ class EvaluationWorkflowService:
             "generate_report": self._step_generate_report,
             "improvement_suggestions": self._step_improvement_suggestions,
         }
-        timeout_seconds = settings.evaluation_step_timeouts.get(step_key)
-        step_name = next(item["name"] for item in WORKFLOW_STEPS if item["key"] == step_key)
-
-        def _execute() -> str | dict:
-            # CRITICAL: ThreadPoolExecutor workers do not inherit parent contextvars.
-            # Re-bind from the persisted WorkflowContext.model_selection snapshot.
-            with use_workflow_runtime(
-                selection=context.model_selection,
-                step_key=step_key,
-                evaluation_task_id=context.evaluation_task_id,
-                project_id=context.project_id,
-            ):
-                worker_db = SessionLocal()
-                try:
-                    return handlers[step_key](worker_db, context)
-                finally:
-                    worker_db.close()
-
-        bound_llm = resolve_llm_model_id_from_selection(context.model_selection)
-        logger.info(
-            "工作流步骤开始 key=%s name=%s timeout=%s selection_hash=%s task_id=%s llm_model_id=%s",
-            step_key,
-            step_name,
-            timeout_seconds,
-            context.selection_hash,
-            context.evaluation_task_id,
-            bound_llm,
-        )
-        started_at = datetime.now()
-        heartbeat_stop = threading.Event()
-        heartbeat_thread: threading.Thread | None = None
-        # Always bump update_time while a step runs so stale recovery can distinguish
-        # a dead worker (no process lock + stale update_time) from a live long step.
-        if context.evaluation_task_id:
-
-            def _heartbeat_loop() -> None:
-                while not heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
-                    self._touch_task_activity(context.evaluation_task_id)
-                    if settings.EVALUATION_TASK_HEARTBEAT_TIMEOUT is not None:
-                        self._touch_task_heartbeat(context.evaluation_task_id)
-
-            heartbeat_thread = threading.Thread(
-                target=_heartbeat_loop,
-                daemon=True,
-                name=f"eval-heartbeat-{context.evaluation_task_id}",
-            )
-            heartbeat_thread.start()
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_execute)
-            try:
-                return future.result(timeout=timeout_seconds)
-            except FuturesTimeoutError as exc:
-                elapsed = (datetime.now() - started_at).total_seconds()
-                logger.warning(
-                    "工作流步骤超时 key=%s name=%s timeout=%s elapsed=%.3fs selection_hash=%s",
-                    step_key,
-                    step_name,
-                    timeout_seconds,
-                    elapsed,
-                    context.selection_hash,
-                )
-                if timeout_seconds is None:
-                    raise TimeoutError(f"步骤「{step_name}」执行超时（配置值：None）") from exc
-                minutes = int(timeout_seconds) // 60
-                raise TimeoutError(
-                    f"步骤「{step_name}」执行超时（超过 {minutes} 分钟，配置值：{timeout_seconds} 秒）"
-                ) from exc
-            finally:
-                heartbeat_stop.set()
-                if heartbeat_thread is not None:
-                    heartbeat_thread.join(timeout=1)
-                elapsed = (datetime.now() - started_at).total_seconds()
-                logger.info(
-                    "工作流步骤结束 key=%s name=%s elapsed=%.3fs timeout=%s selection_hash=%s",
-                    step_key,
-                    step_name,
-                    elapsed,
-                    timeout_seconds,
-                    context.selection_hash,
-                )
+        with use_workflow_runtime(
+            selection=context.model_selection,
+            step_key=step_key,
+            evaluation_task_id=context.evaluation_task_id,
+            project_id=context.project_id,
+        ), SessionLocal() as db:
+            return handlers[step_key](db, context)
 
     def _fail_workflow(
         self,
@@ -1922,6 +1754,7 @@ class EvaluationWorkflowService:
         *,
         error_detail: dict | None = None,
     ) -> None:
+        failed_key = task.current_step
         for step_index, step in enumerate(steps):
             if step["status"] == "running":
                 self._mark_step_failed(db, task, steps, step_index, error_message, error_detail=error_detail)
@@ -1938,6 +1771,7 @@ class EvaluationWorkflowService:
             db,
             task,
             status="failed",
+            error_step_key=failed_key,
             error_message=safe_error,
         )
 
@@ -2155,6 +1989,7 @@ class EvaluationWorkflowService:
             "result": {
                 "tender_chunk_count": tender_count,
                 "bid_chunk_count": bid_count,
+                "chunk_versions": self._load_task_context(db.get(EvaluationTask, context.evaluation_task_id)).get("chunk_versions", {}),
                 "tender_file_ids": context.tender_file_ids,
                 "bid_file_ids": context.bid_file_ids,
             },
@@ -2305,6 +2140,7 @@ class EvaluationWorkflowService:
         failed = result.get("failed_items") or []
         success_count = result.get("success_count") or 0
         failed_count = result.get("failed_count") or len(failed)
+        pending_count = result.get("pending_count") or 0
         items = result.get("items") or []
         total = result.get("total") or len(items)
         # Prefer the model actually used during scoring if progress reported one.
@@ -2312,6 +2148,7 @@ class EvaluationWorkflowService:
         progress = {
             "status": "completed_with_failures" if failed else "completed",
             "phase": "ai_score",
+            "pending_count": pending_count,
             "total": total,
             "completed": total,
             "success_count": success_count,
@@ -2329,6 +2166,8 @@ class EvaluationWorkflowService:
                 else f"生成AI评分结果 {len(items)} 项"
             ),
         }
+        if pending_count:
+            progress["message"] = f"已评分 {success_count} 项，失败 {failed_count} 项，待复核 {pending_count} 项"
         self._update_ai_score_progress(context.evaluation_task_id, progress)
         if failed:
             message = progress["message"]
@@ -2379,6 +2218,9 @@ class EvaluationWorkflowService:
                 task.context_json = json.dumps(payload, ensure_ascii=False)
                 db.commit()
 
+        if history_run_id:
+            # A report-only retry has a fresh run and reuses the upstream scores.
+            evaluation_history_service.create_from_completed_task(db, task)
         report_status = None
         if history_run_id:
             try:
@@ -2781,17 +2623,13 @@ class EvaluationWorkflowService:
 
     def _generate_chunks_for_file(self, db: Session, context: WorkflowContext, file_id: int) -> int:
         uploaded_file = self._get_file(db, file_id)
-        existing_chunk_count = db.query(DocumentChunk.id).filter(DocumentChunk.file_id == file_id).count()
-        # document_chunks 是“文件级”产物，不应该因为切换 selection_hash 而重复删除/重建。
-        # 否则会触发 FK 清理（score_items/evidence_candidates），导致其它文件组合的历史结果丢失。
-        if existing_chunk_count > 0:
-            return existing_chunk_count
-
+        task = db.get(EvaluationTask, context.evaluation_task_id)
+        if not task:
+            raise ValueError("缺少切片所属评标任务")
+        mode = self.file_chunk_mode(task, file_id)
         parsed_document = db.query(ParsedDocument).filter(ParsedDocument.file_id == file_id).first()
         if not parsed_document or not parsed_document.json_path:
             raise ValueError(f"缺少解析结果，无法切片：{uploaded_file.original_filename}")
-        task = db.query(EvaluationTask).filter(EvaluationTask.id == context.evaluation_task_id).first()
-        mode = self.file_chunk_mode(task, file_id) if task is not None else None
         strategy = {"chunk_mode": "plain"} if mode == "plain" else None
         if strategy is None and settings.ENABLE_OUTLINE_CONFIRM_STEP:
             outline_profile = (
@@ -2845,21 +2683,15 @@ class EvaluationWorkflowService:
                     "level_rules": level_rules,
                     "outline_tree": outline_tree,
                 }
-        chunks, _ = chunk_service.generate_chunks(
-            project_id=context.project_id,
-            file_id=file_id,
-            result_json_path=parsed_document.json_path,
-            strategy=strategy,
-        )
-        if not chunks:
-            raise ValueError(f"未生成有效切片：{uploaded_file.original_filename}")
-        payload = chunk_service.replace_file_chunks(
-            db,
-            uploaded_file,
-            chunks,
-            selection_hash=context.selection_hash or None,
-        )
-        return payload["chunk_count"]
+        key = fingerprint(parsed_document.json_path, strategy, mode)
+
+        def generate():
+            return chunk_service.generate_chunks(
+                project_id=context.project_id, file_id=file_id, result_json_path=parsed_document.json_path,
+                strategy=strategy, version_key=key,
+            )[0]
+
+        return pin_chunks(db, task, uploaded_file, key, generate)
 
     @staticmethod
     def _resolve_file_strategy_params(file_strategy: dict | None) -> tuple[list[dict], int | None]:
@@ -2919,7 +2751,7 @@ class EvaluationWorkflowService:
             score_item.project_id,
             query_embedding,
             top_k=top_k,
-            selection_hash=getattr(score_item, "selection_hash", None),
+            selection_hash=index_scope(db, getattr(score_item, "selection_hash", None)),
         )
         results = []
         for match in matches:
@@ -3075,279 +2907,23 @@ class EvaluationWorkflowService:
         try:
             from app.services.evaluation_history_service import evaluation_history_service
 
-            evaluation_history_service.sync_run_from_task(db, task, **kwargs)
+            synced = evaluation_history_service.sync_run_from_task(db, task, **kwargs)
+            if not synced and db.info.get("claim"):
+                raise RuntimeError("执行记录同步失败")
+        except LeaseLost:
+            raise
         except Exception:
             logger.exception("同步历史运行状态失败 task_id=%s", getattr(task, "id", None))
+            if db.info.get("claim"):
+                raise
 
-    def _freeze_step_artifacts(self, db: Session, task: EvaluationTask, step_key: str) -> None:
-        """Persist immutable step artifacts for the current history run."""
-        try:
-            from app.services.evaluation_artifact_store import evaluation_artifact_store
-            from app.services.evaluation_history_service import evaluation_history_service
+    def _freeze_step_artifacts(self, db, task, step_key):
+        from app.workflow.artifacts import freeze_step_artifacts
 
-            context = self._load_task_context(task)
-            history_run_id = context.get("history_run_id")
-            if not history_run_id:
-                return
-            run = evaluation_history_service.get_run(db, task.project_id, int(history_run_id))
-            if not run or not run.run_instance_id:
-                return
-
-            steps = self._load_steps(task)
-            step = next((item for item in steps if item.get("key") == step_key), None)
-            result = (step or {}).get("result") if isinstance((step or {}).get("result"), dict) else {}
-
-            if step_key == "parse_files":
-                from app.models.parsed_document import ParsedDocument
-                from app.models.uploaded_file import UploadedFile
-
-                file_ids = list(dict.fromkeys([*(context.get("tender_file_ids") or []), *(context.get("bid_file_ids") or [])]))
-                if not file_ids:
-                    tender_ids, bid_ids = self._read_selected_file_ids(task)
-                    file_ids = [*tender_ids, *bid_ids]
-                docs = (
-                    db.query(ParsedDocument)
-                    .filter(ParsedDocument.file_id.in_(file_ids))
-                    .all()
-                    if file_ids
-                    else []
-                )
-                summary = []
-                for doc in docs:
-                    uploaded = db.query(UploadedFile).filter(UploadedFile.id == doc.file_id).first()
-                    summary.append(
-                        {
-                            "file_id": doc.file_id,
-                            "file_name": uploaded.original_filename if uploaded else None,
-                            "parse_status": doc.parse_status,
-                            "parser": doc.parser,
-                            "json_path": doc.json_path,
-                            "markdown_path": getattr(doc, "markdown_path", None),
-                            "error_message": doc.error_message,
-                        }
-                    )
-                    if doc.json_path:
-                        parent = Path(doc.json_path).parent
-                        evaluation_artifact_store.copy_tree(
-                            db,
-                            history_run=run,
-                            step_key=step_key,
-                            artifact_type="parse_bundle",
-                            name=f"file_{doc.file_id}",
-                            source_dir=parent,
-                            dest_subdir=f"parse/{doc.file_id}",
-                            meta={"file_id": doc.file_id, "parse_status": doc.parse_status},
-                        )
-                evaluation_artifact_store.write_json(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type="parse_summary",
-                    name="summary",
-                    payload={"files": summary, "result": result},
-                )
-            elif step_key in {"recognize_outline", "confirm_outline_strategy"}:
-                from app.services.document_outline_service import document_outline_service
-
-                profiles = document_outline_service.list_profiles_by_task(db, task.id)
-                file_ids = [profile.file_id for profile in profiles]
-                from app.models.uploaded_file import UploadedFile
-
-                file_map = {
-                    item.id: item
-                    for item in (
-                        db.query(UploadedFile).filter(UploadedFile.id.in_(file_ids)).all() if file_ids else []
-                    )
-                }
-                serialized = [
-                    document_outline_service.serialize_profile(
-                        profile, uploaded_file=file_map.get(profile.file_id)
-                    )
-                    for profile in profiles
-                ]
-                artifact_type = "outline_auto" if step_key == "recognize_outline" else "outline_confirmed"
-                evaluation_artifact_store.write_json(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type=artifact_type,
-                    name="outline",
-                    payload={
-                        "profiles": serialized,
-                        "title_format_options": document_outline_service.title_format_options(),
-                        "result": result,
-                    },
-                    subdir="outline",
-                )
-            elif step_key == "generate_chunks":
-                from app.models.document_chunk import DocumentChunk
-
-                tender_ids, bid_ids = self._read_selected_file_ids(task)
-                file_ids = [*tender_ids, *bid_ids]
-                rows = []
-                if file_ids:
-                    chunks = (
-                        db.query(DocumentChunk)
-                        .filter(DocumentChunk.file_id.in_(file_ids))
-                        .order_by(DocumentChunk.file_id.asc(), DocumentChunk.chunk_index.asc())
-                        .all()
-                    )
-                    for chunk in chunks:
-                        rows.append(
-                            {
-                                "id": chunk.id,
-                                "file_id": chunk.file_id,
-                                "chunk_index": chunk.chunk_index,
-                                "content": chunk.content,
-                                "title_path": chunk.title_path,
-                                "page_start": chunk.page_start,
-                                "page_end": chunk.page_end,
-                                "chunk_mode": getattr(chunk, "chunk_mode", None),
-                            }
-                        )
-                evaluation_artifact_store.write_jsonl(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type="chunks_bundle",
-                    name="chunks",
-                    rows=rows,
-                    meta={"result": result},
-                    subdir="chunks",
-                )
-            elif step_key == "extract_score_rules":
-                from app.services.score_rule_query_service import score_rule_query_service
-
-                tree = score_rule_query_service.load_score_rule_tree(
-                    db,
-                    project_id=task.project_id,
-                    selection_hash=task.selection_hash,
-                    evaluation_task_id=task.id,
-                )
-                evaluation_artifact_store.write_json(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type="score_rules",
-                    name="score_rules",
-                    payload={"score_tree": tree, "result": result},
-                )
-            elif step_key == "vector_index":
-                evaluation_artifact_store.write_json(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type="vector_meta",
-                    name="vector_meta",
-                    payload={
-                        "result": result,
-                        "collection": f"project_{task.project_id}_sel_{task.selection_hash}",
-                        "model_selection": context.get("model_selection"),
-                    },
-                )
-            elif step_key == "reranker_search":
-                # Freeze the full live candidate set for THIS run_instance_id before
-                # any later same-hash re-run replaces evidence_candidates.
-                from app.models.evidence_candidate import EvidenceCandidate
-                from app.services.review_workbench_service import review_workbench_service
-
-                candidates = (
-                    db.query(EvidenceCandidate)
-                    .filter(
-                        EvidenceCandidate.project_id == task.project_id,
-                        EvidenceCandidate.selection_hash == task.selection_hash,
-                    )
-                    .order_by(
-                        EvidenceCandidate.score_item_id.asc(),
-                        EvidenceCandidate.rerank_score.desc(),
-                        EvidenceCandidate.match_score.desc(),
-                        EvidenceCandidate.id.asc(),
-                    )
-                    .all()
-                )
-                rows = [
-                    review_workbench_service._serialize_evidence(db, candidate)
-                    for candidate in candidates
-                ]
-                model_selection = context.get("model_selection") if isinstance(context.get("model_selection"), dict) else {}
-                reranker_model = (
-                    (model_selection.get("effective") or {}).get("reranker")
-                    or (model_selection.get("selected") or {}).get("reranker")
-                )
-                evaluation_artifact_store.write_jsonl(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type="rerank_evidence",
-                    name="evidence",
-                    rows=rows,
-                    meta={
-                        "result": result,
-                        "selection_hash": task.selection_hash,
-                        "evaluation_task_id": task.id,
-                        "run_instance_id": run.run_instance_id,
-                        "reranker_model": reranker_model,
-                        "evidence_count": len(rows),
-                        "valid_count": sum(1 for row in rows if row.get("is_valid_evidence")),
-                    },
-                    subdir="rerank",
-                )
-            elif step_key == "ai_score":
-                from app.services.review_workbench_service import review_workbench_service
-
-                tender_ids, bid_ids = self._read_selected_file_ids(task)
-                workbench = review_workbench_service.get_project_workbench(
-                    db,
-                    task.project_id,
-                    tender_file_ids=tender_ids,
-                    bid_file_ids=bid_ids,
-                    light=False,
-                    allow_incomplete_task=True,
-                )
-                evaluation_artifact_store.write_json(
-                    db,
-                    history_run=run,
-                    step_key=step_key,
-                    artifact_type="ai_scores",
-                    name="ai_scores",
-                    payload=workbench or {},
-                )
-            elif step_key == "generate_report":
-                excel_path = context.get("excel_path")
-                word_path = context.get("word_path")
-                if excel_path:
-                    evaluation_artifact_store.copy_file(
-                        db,
-                        history_run=run,
-                        step_key=step_key,
-                        artifact_type="report_excel",
-                        name="excel",
-                        source_file=Path(excel_path),
-                        dest_subdir="reports",
-                        meta={"excel_name": context.get("excel_name")},
-                    )
-                if word_path:
-                    evaluation_artifact_store.copy_file(
-                        db,
-                        history_run=run,
-                        step_key=step_key,
-                        artifact_type="report_word",
-                        name="word",
-                        source_file=Path(word_path),
-                        dest_subdir="reports",
-                        meta={"word_name": context.get("word_name")},
-                    )
-            db.commit()
-        except Exception:
-            logger.exception(
-                "冻结步骤产物失败 task_id=%s step_key=%s",
-                getattr(task, "id", None),
-                step_key,
-            )
-            try:
-                db.rollback()
-            except Exception:
-                pass
+        freeze_step_artifacts(
+            db, task, step_key, context=self._load_task_context(task), steps=self._load_steps(task),
+            selected_ids=self._read_selected_file_ids(task), chunk_mode=self.file_chunk_mode,
+        )
 
     def _mark_step_running(self, db: Session, task: EvaluationTask, steps: list[dict], index: int) -> None:
         step = steps[index]
@@ -3435,14 +3011,7 @@ class EvaluationWorkflowService:
                     for key, value in error_detail.items()
                 }
             }
-        self._persist_task(db, task, steps)
-        self._sync_history_run(
-            db,
-            task,
-            status="failed",
-            error_message=safe_message,
-            error_step_key=step.get("key"),
-        )
+        # _fail_workflow persists the failed step and terminal status together.
 
 
 evaluation_workflow_service = EvaluationWorkflowService()

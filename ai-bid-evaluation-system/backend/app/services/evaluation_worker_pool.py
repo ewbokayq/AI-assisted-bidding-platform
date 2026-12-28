@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import socket
 import threading
@@ -9,14 +10,15 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy.orm import Session
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, defer
+from app.workflow.lifecycle import LeaseLost
 
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.evaluation_history_run import EvaluationHistoryRun
 from app.models.evaluation_task import EvaluationTask
 from app.services.evaluation_history_service import (
-    ACTIVE_HISTORY_STATUSES,
     evaluation_history_service,
 )
 
@@ -55,6 +57,9 @@ class EvaluationWorkerPool:
         self._thread: threading.Thread | None = None
         self._active_lock = threading.Lock()
         self._active_run_ids: set[int] = set()
+        self._owners: dict[int, str] = {}
+        self._heartbeat_thread: threading.Thread | None = None
+        self._executors: set[threading.Thread] = set()
         self._cancel_lock = threading.Lock()
         self._cancelled_project_ids: set[int] = set()
         self._cancelled_run_ids: set[int] = set()
@@ -150,12 +155,21 @@ class EvaluationWorkerPool:
     def start(self) -> None:
         if self._started:
             return
+        with SessionLocal() as db:
+            if settings.EVALUATION_MARK_RUNNING_TASKS_FAILED_ON_STARTUP:
+                from app.services.evaluation_workflow_service import evaluation_workflow_service
+                evaluation_workflow_service.recover_interrupted_tasks_on_startup(db)
+            self.mark_orphaned_runs_interrupted(db)
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._loop,
             name=f"eval-worker-pool-{self.worker_id}",
             daemon=True,
         )
+        self._heartbeat_thread = threading.Thread(
+            target=self._renew_loop, name=f"eval-renew-{self.worker_id}", daemon=True,
+        )
+        self._heartbeat_thread.start()
         self._thread.start()
         self._started = True
         logger.info(
@@ -166,32 +180,18 @@ class EvaluationWorkerPool:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=5)
+        deadline = time.monotonic() + 5
+        for thread in (self._thread, self._heartbeat_thread):
+            if thread:
+                thread.join(timeout=max(0, deadline - time.monotonic()))
+        with self._active_lock:
+            pending = list(self._executors)
+        for thread in pending:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
         self._started = False
 
     def mark_orphaned_runs_interrupted(self, db: Session) -> int:
-        """On process start: mark previously running rows as interrupted for resume."""
-        now = datetime.now()
-        rows = (
-            db.query(EvaluationHistoryRun)
-            .filter(EvaluationHistoryRun.status.in_(["running", "queued"]))
-            .all()
-        )
-        count = 0
-        for run in rows:
-            # Keep awaiting_confirmation as-is.
-            if run.status == "queued" and not run.worker_id:
-                continue
-            run.status = "interrupted"
-            run.phase_message = "服务重启导致任务中断，等待自动续跑"
-            run.worker_id = None
-            run.lease_expires_at = None
-            run.error_message = run.error_message or "服务重启中断"
-            count += 1
-        if count:
-            db.commit()
-        return count
+        return self._requeue_expired_leases(db)
 
     def enqueue_existing(self, history_run_id: int) -> None:
         """Wake loop; run is already queued in DB."""
@@ -208,9 +208,16 @@ class EvaluationWorkerPool:
         with self._active_lock:
             return len(self._active_run_ids)
 
-    def _tick(self) -> None:
-        if self._active_count() >= self.max_concurrent:
+    def _renew_loop(self) -> None:
+        # A slow claim SELECT must never delay renewals for unrelated jobs.
+        interval = max(1, min(settings.EVALUATION_WORKER_HEARTBEAT_SECONDS, self.lease_seconds / 3))
+        while not self._stop.wait(interval):
             self._heartbeat_active()
+
+    def _tick(self) -> None:
+        if self._heartbeat_thread is None:
+            self._heartbeat_active()
+        if self._active_count() >= self.max_concurrent:
             return
         db = SessionLocal()
         try:
@@ -221,80 +228,83 @@ class EvaluationWorkerPool:
             history_run_id = claimed.id
             with self._active_lock:
                 self._active_run_ids.add(history_run_id)
+                self._owners[history_run_id] = claimed.worker_id
             thread = threading.Thread(
                 target=self._execute_claimed,
-                args=(history_run_id,),
+                args=(history_run_id, claimed.worker_id),
                 name=f"eval-run-{history_run_id}",
                 daemon=True,
             )
-            thread.start()
+            with self._active_lock:
+                self._executors.add(thread)
+                thread.start()
         finally:
             db.close()
 
     def _heartbeat_active(self) -> None:
         with self._active_lock:
-            ids = list(self._active_run_ids)
-        if not ids:
+            owners = {rid: self._owners.get(rid, self.worker_id) for rid in self._active_run_ids}
+        if not owners:
             return
         db = SessionLocal()
         try:
             now = datetime.now()
             lease = now + timedelta(seconds=self.lease_seconds)
-            rows = (
-                db.query(EvaluationHistoryRun)
-                .filter(
-                    EvaluationHistoryRun.id.in_(ids),
-                    EvaluationHistoryRun.worker_id == self.worker_id,
-                )
-                .all()
-            )
-            for run in rows:
-                run.last_heartbeat_at = now
-                run.lease_expires_at = lease
-            if rows:
-                db.commit()
+            for rid, owner in owners.items():
+                db.query(EvaluationHistoryRun).filter(
+                    EvaluationHistoryRun.id == rid, EvaluationHistoryRun.worker_id == owner,
+                    EvaluationHistoryRun.status == "running",
+                    EvaluationHistoryRun.lease_expires_at > now,
+                ).update({"last_heartbeat_at": now, "lease_expires_at": lease}, synchronize_session=False)
+            db.commit()
         except Exception:
             db.rollback()
             logger.exception("刷新评标 lease 心跳失败")
         finally:
             db.close()
 
-    def _requeue_expired_leases(self, db: Session) -> None:
+    def _requeue_expired_leases(self, db: Session) -> int:
         now = datetime.now()
-        rows = (
-            db.query(EvaluationHistoryRun)
-            .filter(
-                EvaluationHistoryRun.status == "running",
-                EvaluationHistoryRun.lease_expires_at.isnot(None),
-                EvaluationHistoryRun.lease_expires_at < now,
-            )
-            .all()
-        )
-        changed = 0
-        for run in rows:
-            with self._active_lock:
-                if run.id in self._active_run_ids and run.worker_id == self.worker_id:
-                    continue
-            run.status = "interrupted"
-            run.phase_message = "执行租约过期，等待续跑"
-            run.worker_id = None
-            run.lease_expires_at = None
-            changed += 1
-        if changed:
-            db.commit()
-            logger.warning("已将 %s 个租约过期评标标记为 interrupted", changed)
+        changed = db.query(EvaluationHistoryRun).filter(
+            EvaluationHistoryRun.status == "running",
+            or_(EvaluationHistoryRun.lease_expires_at.is_(None), EvaluationHistoryRun.lease_expires_at <= now),
+        ).update(dict(status="interrupted", phase_message="执行租约过期，等待续跑",
+                      worker_id=None, lease_expires_at=None), synchronize_session=False)
+        db.commit()
+        return changed
 
     def _claim_next(self, db: Session) -> EvaluationHistoryRun | None:
-        now = datetime.now()
-        candidates = (
-            db.query(EvaluationHistoryRun)
-            .filter(EvaluationHistoryRun.status.in_(["queued", "interrupted"]))
-            .order_by(EvaluationHistoryRun.id.asc())
-            .limit(20)
-            .all()
-        )
-        for run in candidates:
-            if not run.selection_hash:
+        # Lock the combo's task first, then re-read the candidate under a row lock.
+        # Waiting on a different worker must not turn a stale SELECT into a second claim.
+        candidates = db.query(
+            EvaluationHistoryRun.id, EvaluationHistoryRun.source_evaluation_task_id,
+        ).filter(
+            EvaluationHistoryRun.status.in_(["queued", "interrupted"]),
+            EvaluationHistoryRun.selection_hash.isnot(None),
+        ).order_by(EvaluationHistoryRun.id).all()
+        for rid, task_id in candidates:
+            with self._active_lock:
+                if rid in self._active_run_ids:
+                    continue
+            task = db.query(EvaluationTask).filter(
+                EvaluationTask.id == task_id
+            ).with_for_update().populate_existing().first()
+            run = db.query(EvaluationHistoryRun).options(
+                defer(EvaluationHistoryRun.results_snapshot_json)
+            ).filter(EvaluationHistoryRun.id == rid).with_for_update().populate_existing().first()
+            if not run or run.status not in {"queued", "interrupted"}:
+                db.rollback()
+                continue
+            now = datetime.now()
+            binding = evaluation_history_service._load_json(task.context_json, {}) if task else {}
+            if (not task or task.status == "cancelled" or
+                    binding.get("history_run_id") not in (None, rid) or
+                    task.project_id != run.project_id or task.selection_hash != run.selection_hash):
+                run.status = "cancelled"
+                run.finished_at = now
+                run.phase_message = "关联任务已取消或执行已被替代"
+                run.worker_id = run.lease_expires_at = None
+                db.commit()
                 continue
             if self.is_project_cancel_requested(run.project_id) or self.is_run_cancel_requested(
                 run.id
@@ -320,16 +330,17 @@ class EvaluationWorkerPool:
                     EvaluationHistoryRun.id != run.id,
                     EvaluationHistoryRun.status.in_(["running", "awaiting_confirmation"]),
                 )
-                .first()
+                .with_for_update().first()
             )
             if sibling_active:
+                db.rollback()
                 continue
             run.status = "running"
-            run.worker_id = self.worker_id
+            run.worker_id = f"{self.worker_id[:28]}-{uuid.uuid4().hex}"
             run.last_heartbeat_at = now
             run.lease_expires_at = now + timedelta(seconds=self.lease_seconds)
             run.started_at = run.started_at or now
-            run.phase_message = run.phase_message or "正在执行"
+            run.phase_message = "正在执行"
             try:
                 db.commit()
                 db.refresh(run)
@@ -340,11 +351,11 @@ class EvaluationWorkerPool:
                 return None
         return None
 
-    def _execute_claimed(self, history_run_id: int) -> None:
+    def _execute_claimed(self, history_run_id: int, owner: str) -> None:
         db = SessionLocal()
         try:
             run = db.query(EvaluationHistoryRun).filter(EvaluationHistoryRun.id == history_run_id).first()
-            if not run:
+            if not run or run.worker_id != owner or run.status != "running":
                 return
             if self.is_project_cancel_requested(run.project_id) or self.is_run_cancel_requested(
                 history_run_id
@@ -392,40 +403,53 @@ class EvaluationWorkerPool:
                 run.frozen_model_selection_json or run.model_selection_json, {}
             )
 
+            from app.workflow.lifecycle import check_owner
+            check_owner(db.connection(), history_run_id, owner)
             # Keep history_run_id on task context.
             context = evaluation_history_service._load_json(task.context_json, {})
             context["history_run_id"] = run.id
             context["run_instance_id"] = run.run_instance_id
             if model_selection:
                 context["model_selection"] = model_selection
-            task.context_json = __import__("json").dumps(context, ensure_ascii=False)
+            task.context_json = json.dumps(context, ensure_ascii=False)
             task.status = "running"
             # Prefer history step snapshot when resuming so restart-failed markers don't force full redo.
             if has_progress and steps:
-                task.steps_json = __import__("json").dumps(steps, ensure_ascii=False)
+                task.steps_json = json.dumps(steps, ensure_ascii=False)
+            project_id = run.project_id
             db.commit()
+            db.close()
 
             # Execute synchronously in this worker thread (run_workflow uses its own sessions).
             evaluation_workflow_service.run_claimed_history_run(
-                project_id=run.project_id,
-                history_run_id=run.id,
+                project_id=project_id,
+                history_run_id=history_run_id,
                 tender_file_ids=tender_ids,
                 bid_file_ids=bid_ids,
                 from_step_key=from_step if has_progress else None,
                 model_selection=model_selection or None,
-                worker_id=self.worker_id,
+                worker_id=owner,
             )
+        except LeaseLost:
+            logger.info("运行已撤销 history_run_id=%s", history_run_id)
         except Exception as exc:
+            db.rollback()
             logger.exception("执行评标运行失败 history_run_id=%s", history_run_id)
             try:
                 run = db.query(EvaluationHistoryRun).filter(EvaluationHistoryRun.id == history_run_id).first()
-                if run and run.status in ACTIVE_HISTORY_STATUSES:
+                if run and run.status == "running" and run.worker_id == owner:
+                    from app.workflow.lifecycle import check_owner
+                    check_owner(db.connection(), history_run_id, owner)
+                    task = db.get(EvaluationTask, run.source_evaluation_task_id)
                     run.status = "failed"
                     from app.utils.secret_redaction import redact_sensitive
 
                     safe_error = redact_sensitive(f"{type(exc).__name__}")
                     run.error_message = safe_error
                     run.phase_message = f"执行失败：{safe_error}"
+                    if task:
+                        task.status = "failed"
+                        task.error_message = run.error_message
                     run.finished_at = datetime.now()
                     run.worker_id = None
                     run.lease_expires_at = None
@@ -435,6 +459,8 @@ class EvaluationWorkerPool:
         finally:
             with self._active_lock:
                 self._active_run_ids.discard(history_run_id)
+                self._owners.pop(history_run_id, None)
+                self._executors.discard(threading.current_thread())
             db.close()
 
 

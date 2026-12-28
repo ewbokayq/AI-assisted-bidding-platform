@@ -9,7 +9,7 @@ from app.core.database import get_db
 from app.models.project import Project
 from app.models.uploaded_file import UploadedFile
 from app.schemas.uploaded_file import UploadedFileOut
-from app.services.file_delete_service import file_delete_service
+from app.services.file_delete_service import FileInUse, file_delete_service
 from app.services.attachment_pdf_service import attachment_pdf_service, PreviewError
 from app.services.attachment_excel_html_service import attachment_excel_html_service
 from app.services.file_preview_service import file_preview_service
@@ -161,8 +161,13 @@ async def upload_file(
         file_type=file_type,
         **saved_file,
     )
-    db.add(uploaded_file)
-    db.commit()
+    try:
+        db.add(uploaded_file)
+        db.commit()
+    except Exception:
+        db.rollback()
+        Path(saved_file["file_path"]).unlink(missing_ok=True)
+        raise
     db.refresh(uploaded_file)
 
     return success_response(UploadedFileOut.model_validate(uploaded_file).model_dump(mode="json"))
@@ -259,6 +264,8 @@ def preview_file(file_id: int, db: Session = Depends(get_db)):
 def delete_file(file_id: int, db: Session = Depends(get_db)):
     try:
         result = file_delete_service.delete_uploaded_file(db, file_id)
+    except FileInUse as exc:
+        return error_response(str(exc), code=409, status_code=409)
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if message == "文件不存在" else 500

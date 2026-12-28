@@ -1,5 +1,6 @@
 import logging
 import traceback
+from contextlib import asynccontextmanager
 
 from app.utils.secret_redaction import install_secret_log_redaction, redact_sensitive
 
@@ -20,79 +21,43 @@ from app.api.score_rule_nodes import router as score_rule_nodes_router
 from app.api.review_workbench import router as review_workbench_router
 from app.api.reranker import router as reranker_router
 from app.core.config import settings
-from app.core.database import SessionLocal
 from app.core.migrations import run_startup_migrations
-from app.models.uploaded_file import UploadedFile
-from app.services.evaluation_workflow_service import evaluation_workflow_service
 from app.services.model_health_service import model_health_service
 from app.utils.response import success_response
 
 
 logger = logging.getLogger(__name__)
 
-for runtime_dir in settings.ensure_runtime_dirs():
-    logger.info("运行时目录已就绪：%s", runtime_dir.name)
-
-_llm_summary = settings.llm_runtime_summary()
-logger.info(
-    "LLM 配置：provider=%s model=%s api_configured=%s key_configured=%s timeout=%s auth_scheme=%s",
-    _llm_summary["provider"],
-    _llm_summary["model"],
-    bool(str(_llm_summary.get("api_url") or "").strip()),
-    _llm_summary["key_configured"],
-    _llm_summary["timeout"],
-    _llm_summary["auth_scheme"],
-)
-
-run_startup_migrations()
-
-def recover_stale_evaluation_tasks() -> None:
-    db = SessionLocal()
-    try:
-        # Prefer lease-based interrupt+resume via worker pool; optional hard-fail fallback.
-        recovered = evaluation_workflow_service.recover_interrupted_tasks_on_startup(db)
-        if recovered:
-            logger.info("启动时已处理 %s 个因服务重启中断的一键评标任务", recovered)
-        from app.services.evaluation_worker_pool import evaluation_worker_pool
-
-        interrupted = evaluation_worker_pool.mark_orphaned_runs_interrupted(db)
-        if interrupted:
-            logger.info("启动时已将 %s 个失联评标运行标记为 interrupted 待续跑", interrupted)
-    except Exception as exc:
-        logger.exception("恢复一键评标任务失败：%s", exc)
-    finally:
-        db.close()
-
-
-recover_stale_evaluation_tasks()
-
-try:
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     from app.services.evaluation_worker_pool import evaluation_worker_pool
 
-    evaluation_worker_pool.start()
-except Exception as exc:
-    logger.exception("启动评标 WorkerPool 失败：%s", exc)
+    for runtime_dir in settings.ensure_runtime_dirs():
+        logger.info("运行时目录已就绪：%s", runtime_dir.name)
 
-
-def log_uploaded_files_count() -> None:
-    db = SessionLocal()
+    _llm_summary = settings.llm_runtime_summary()
+    logger.info(
+        "LLM 配置：provider=%s model=%s api_configured=%s key_configured=%s timeout=%s auth_scheme=%s",
+        _llm_summary["provider"],
+        _llm_summary["model"],
+        bool(str(_llm_summary.get("api_url") or "").strip()),
+        _llm_summary["key_configured"],
+        _llm_summary["timeout"],
+        _llm_summary["auth_scheme"],
+    )
+    run_startup_migrations()
+    if settings.EVALUATION_EMBEDDED_WORKER:
+        evaluation_worker_pool.start()
     try:
-        count = db.query(UploadedFile).count()
-        logger.info("当前 uploaded_files 表记录数量：%s", count)
-    except Exception as exc:
-        logger.exception("读取 uploaded_files 表记录数量失败：%s", exc)
+        model_health_service.start_background()
+        yield
     finally:
-        db.close()
+        model_health_service.stop_background()
+        if settings.EVALUATION_EMBEDDED_WORKER:
+            evaluation_worker_pool.stop()
 
 
-log_uploaded_files_count()
-
-try:
-    model_health_service.start_background()
-except Exception as exc:
-    logger.exception("启动模型健康检测失败：%s", exc)
-
-app = FastAPI(title="AI辅助评标系统", version="0.1.0")
+app = FastAPI(title="AI辅助评标系统", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.services.score_policy import classify
 from app.models.evaluation_history_run import EvaluationHistoryRun
 from app.models.history_improvement_suggestion import HistoryImprovementSuggestion
 from app.models.project import Project
@@ -20,7 +21,7 @@ from app.services.model_runtime import resolve_llm_model_id_from_selection, use_
 
 logger = logging.getLogger(__name__)
 
-REPORT_SCHEMA_VERSION = "ai-report-v1"
+REPORT_SCHEMA_VERSION = "ai-report-v2"
 MAJOR_ISSUE_LIMIT = 12
 _GENERATION_LOCKS: dict[int, threading.Lock] = {}
 _GENERATION_LOCKS_GUARD = threading.Lock()
@@ -69,7 +70,9 @@ class EvaluationReportService:
                 "report": None,
             }
         report = self._read_saved_report(run)
-        if report and report.get("status") == "completed" and report.get("schema_version") == REPORT_SCHEMA_VERSION:
+        if report and report.get("schema_version") != REPORT_SCHEMA_VERSION:
+            report = None
+        if report and report.get("status") == "completed":
             return {"status": "completed", "history_run_id": history_run_id, "report": report}
         if report and report.get("status") == "generating":
             return {"status": "generating", "history_run_id": history_run_id, "report": report}
@@ -302,20 +305,8 @@ class EvaluationReportService:
                 if not score_item_id and not result:
                     continue
                 max_score = _dec(result.get("max_score", node.get("max_score")))
-                status_raw = (result.get("score_status") or "").lower()
-                suggested = result.get("suggested_score")
-                if status_raw in {"failed", "error"}:
-                    score_status = "failed"
-                    ai_score = None
-                    loss = None
-                elif suggested is None and not result:
-                    score_status = "pending"
-                    ai_score = None
-                    loss = None
-                else:
-                    score_status = "scored"
-                    ai_score = _dec(suggested)
-                    loss = max(Decimal("0"), max_score - ai_score)
+                score_status, ai_score = classify(result)
+                loss = max(Decimal("0"), max_score - ai_score) if ai_score is not None else None
                 manual = result.get("final_score")
                 reviewed = (result.get("review_status") or "") in {"adjusted", "confirmed"}
                 rows.append(
@@ -349,20 +340,8 @@ class EvaluationReportService:
         if not rows and score_results:
             for result in score_results:
                 max_score = _dec(result.get("max_score"))
-                status_raw = (result.get("score_status") or "").lower()
-                suggested = result.get("suggested_score")
-                if status_raw in {"failed", "error"}:
-                    score_status = "failed"
-                    ai_score = None
-                    loss = None
-                elif suggested is None:
-                    score_status = "pending"
-                    ai_score = None
-                    loss = None
-                else:
-                    score_status = "scored"
-                    ai_score = _dec(suggested)
-                    loss = max(Decimal("0"), max_score - ai_score)
+                score_status, ai_score = classify(result)
+                loss = max(Decimal("0"), max_score - ai_score) if ai_score is not None else None
                 rows.append(
                     {
                         "score_item_id": int(result.get("score_item_id") or 0),
@@ -643,6 +622,9 @@ class EvaluationReportService:
         if not isinstance(snapshot, dict):
             snapshot = {}
         snapshot = dict(snapshot)
+        previous = snapshot.get("ai_report")
+        if previous and previous.get("schema_version") != REPORT_SCHEMA_VERSION:
+            snapshot.setdefault("previous_ai_reports", []).append(previous)
         snapshot["ai_report"] = report
         run.results_snapshot_json = json.dumps(snapshot, ensure_ascii=False)
         context = evaluation_history_service._load_json(run.context_snapshot_json, {})

@@ -1,4 +1,5 @@
 from pathlib import Path
+from asyncio import to_thread
 from uuid import uuid4
 
 from fastapi import UploadFile
@@ -23,14 +24,21 @@ class FileService:
         saved_filename = f"{uuid4().hex}{file_ext}"
         saved_path = project_dir / saved_filename
 
-        content = await file.read()
-        saved_path.write_bytes(content)
+        size = 0
+        try:
+            with saved_path.open("xb") as target:
+                while block := await file.read(1024 * 1024):
+                    size += len(block)
+                    await to_thread(target.write, block)
+        except BaseException:
+            saved_path.unlink(missing_ok=True)
+            raise
 
         return {
             "original_filename": original_filename,
             "saved_filename": saved_filename,
             "file_path": str(saved_path),
-            "file_size": len(content),
+            "file_size": size,
             "file_ext": file_ext,
         }
 

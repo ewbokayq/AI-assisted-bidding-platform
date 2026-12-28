@@ -322,8 +322,6 @@ class ProjectDeleteService:
             return {**result, "already_deleted": True, **orphan}
 
         try:
-            result["deleted_reports"] = self._remove_report_files(report_paths)
-
             # FK order: history children → history runs → scoring → rules → docs → tasks → files → project
             result["deleted_improvement_suggestions"] = (
                 db.query(HistoryImprovementSuggestion)
@@ -407,6 +405,7 @@ class ProjectDeleteService:
             raise ValueError(f"删除项目失败：{exc}") from exc
 
         result["phase"] = "cleaning_files"
+        result["deleted_reports"] = self._remove_report_files(report_paths)
         result["vector_collections_deleted"] = vector_store_service.delete_project_collections(
             project_id
         )

@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     EVALUATION_TASK_HEARTBEAT_TIMEOUT: int | None = None
     # Prefer interrupted+resume via worker pool; keep True only as hard fallback.
     EVALUATION_MARK_RUNNING_TASKS_FAILED_ON_STARTUP: bool = False
+    EVALUATION_EMBEDDED_WORKER: bool = True
+    DB_UNIX_SOCKET: str | None = None
     EVALUATION_MAX_CONCURRENT_RUNS: int = 2
     EVALUATION_WORKER_LEASE_SECONDS: int = 120
     EVALUATION_WORKER_HEARTBEAT_SECONDS: int = 30

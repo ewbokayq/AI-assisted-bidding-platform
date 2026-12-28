@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ai_score_result import AIScoreResult
 from app.models.document_chunk import DocumentChunk
+from app.services.chunk_versions import chunk_filter
 from app.models.parsed_document import ParsedDocument
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.score_item import ScoreItem
@@ -418,7 +419,7 @@ class ScoreItemExtractService:
 
         chunks = (
             db.query(DocumentChunk)
-            .filter(DocumentChunk.file_id == tender_file_id)
+            .filter(chunk_filter(db, [tender_file_id], selection_hash))
             .order_by(DocumentChunk.chunk_index.asc())
             .all()
         )

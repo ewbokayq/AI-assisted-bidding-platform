@@ -8,8 +8,8 @@ export function regenerateChunks(fileId) {
   return request.post(`/api/chunks/regenerate/${fileId}`, null, { timeout: 0 })
 }
 
-export function getFileChunks(fileId) {
-  return request.get(`/api/chunks/file/${fileId}`)
+export function getFileChunks(fileId, selectionHash) {
+  return request.get(`/api/chunks/file/${fileId}`, { params: { selection_hash: selectionHash } })
 }
 
 export function getChunkDetail(chunkId) {

@@ -522,6 +522,9 @@
     </el-dialog>
 
     <el-dialog v-model="wb.chunksDialogVisible" title="文档切片" width="980px" destroy-on-close>
+      <p v-if="!wb.chunksLoading && wb.chunks?.length">
+        切片版本 {{ wb.chunks[0].version_key?.slice(0, 12) || '旧版' }}
+      </p>
       <el-table v-loading="wb.chunksLoading" :data="wb.chunks" empty-text="暂无切片">
         <el-table-column prop="chunk_index" label="序号" width="70" />
         <el-table-column prop="title_path" label="标题路径" min-width="260" show-overflow-tooltip />
@@ -987,7 +990,7 @@
         <el-descriptions-item label="评分分类">{{ wb.selectedScoreResult?.category || '-' }}</el-descriptions-item>
         <el-descriptions-item label="评分项名称">{{ wb.selectedScoreResult?.item_name || '-' }}</el-descriptions-item>
         <el-descriptions-item label="最高分">{{ wb.selectedScoreResult?.max_score || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="AI建议分">{{ wb.selectedScoreResult?.suggested_score || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="AI建议分">{{ wb.selectedScoreResult?.suggested_score ?? '待复核' }}</el-descriptions-item>
         <el-descriptions-item label="人工确认分">{{ wb.selectedScoreResult?.final_score || '-' }}</el-descriptions-item>
         <el-descriptions-item label="审核状态">{{ wb.reviewStatusText(wb.selectedScoreResult?.review_status) }}</el-descriptions-item>
         <el-descriptions-item label="AI状态">

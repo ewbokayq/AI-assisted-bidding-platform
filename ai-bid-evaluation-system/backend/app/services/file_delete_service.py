@@ -12,6 +12,7 @@ from app.models.chunk_strategy_confirmation import ChunkStrategyConfirmation
 from app.models.document_chunk import DocumentChunk
 from app.models.document_outline_profile import DocumentOutlineProfile
 from app.models.evaluation_task import EvaluationTask
+from app.models.evaluation_history_run import EvaluationHistoryRun
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.parsed_document import ParsedDocument
 from app.models.score_item import ScoreItem
@@ -22,6 +23,10 @@ from app.services.vector_store_service import vector_store_service
 
 
 logger = logging.getLogger(__name__)
+
+
+class FileInUse(ValueError):
+    pass
 
 
 class FileDeleteService:
@@ -378,6 +383,12 @@ class FileDeleteService:
         affected_hashes = self._selection_hashes_for_tasks(matched_tasks)
         report_paths = evaluation_workflow_service.collect_report_paths_from_tasks(matched_tasks)
         task_ids = [task.id for task in matched_tasks]
+        if any(task.status in {"running", "awaiting_confirmation"} for task in matched_tasks):
+            raise FileInUse("文件仍参与评标，请先结束或取消任务")
+        if task_ids and db.query(EvaluationHistoryRun.id).filter(
+            EvaluationHistoryRun.source_evaluation_task_id.in_(task_ids)
+        ).first():
+            raise FileInUse("文件已关联评标历史，为保留报告与复核记录，不能单独删除")
 
         logger.info(
             "开始删除文件：file_id=%s filename=%s project_id=%s file_type=%s related_task_ids=%s "
@@ -413,8 +424,6 @@ class FileDeleteService:
         }
 
         try:
-            evaluation_workflow_service.prepare_tasks_for_file_deletion(db, matched_tasks)
-
             for selection_hash in affected_hashes:
                 cleanup = self._cleanup_selection_hash_data(db, project_id, selection_hash)
                 result["deleted_scores"] += cleanup["ai_scores_deleted"]
@@ -481,14 +490,6 @@ class FileDeleteService:
 
             result["deleted_rule_nodes"] += self._purge_file_rule_nodes(db, file_id)
 
-            result["deleted_reports"] = self._remove_report_files(report_paths)
-
-            vectors_deleted = 0
-            if chunk_ids:
-                vectors_deleted += vector_store_service.delete_chunk_ids(project_id, chunk_ids)
-            vectors_deleted += vector_store_service.delete_by_file_id(project_id, file_id)
-            result["deleted_vectors"] = vectors_deleted
-
             result["deleted_chunks"] = (
                 db.query(DocumentChunk).filter(DocumentChunk.file_id == file_id).delete(synchronize_session=False)
             )
@@ -518,6 +519,13 @@ class FileDeleteService:
             )
             raise ValueError(f"删除文件失败：{exc}") from exc
 
+        # Never publish irreversible storage changes before the database commits.
+        result["deleted_reports"] = self._remove_report_files(report_paths)
+        try:
+            result["deleted_vectors"] = vector_store_service.delete_by_file_id(project_id, file_id)
+        except Exception:
+            logger.exception("数据库已提交，向量清理待重试 project_id=%s file_id=%s", project_id, file_id)
+            result["vector_cleanup_pending"] = True
         upload_path = Path(uploaded_file.file_path)
         parsed_dir = settings.parsed_results_root_path / str(project_id) / str(file_id)
         result["deleted_upload_paths"] = [

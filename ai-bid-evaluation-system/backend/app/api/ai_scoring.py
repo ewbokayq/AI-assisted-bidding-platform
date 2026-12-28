@@ -28,6 +28,9 @@ def score_project(project_id: int, db: Session = Depends(get_db)):
             "total": len(items),
             "items": items,
             "failed_items": result["failed_items"],
+            "success_count": result["success_count"],
+            "failed_count": result["failed_count"],
+            "pending_count": result["pending_count"],
         },
         message=(
             "success"

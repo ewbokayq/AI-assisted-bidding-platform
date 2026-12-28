@@ -70,25 +70,13 @@ def list_evaluation_history(
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         return error_response("项目不存在", code=404, status_code=404)
-    backfill_created = 0
-    try:
-        # Best-effort: never let a single failed backfill break the history list.
-        backfill_created = evaluation_history_service.backfill_from_existing_completed_tasks(
-            db, project_id=project_id
-        )
-    except Exception:
-        logger.exception("历史补录失败（已忽略，继续返回已有历史） project_id=%s", project_id)
-        try:
-            db.rollback()
-        except Exception:
-            pass
     try:
         payload = evaluation_history_service.list_project_history_grouped(
             db,
             project_id,
             latest_per_model_config=not include_all_executions,
         )
-        payload["backfill_created"] = backfill_created
+        payload["backfill_created"] = 0  # compatibility, list requests are read-only
         payload["include_all_executions"] = include_all_executions
         active_runs = [
             item
@@ -117,14 +105,6 @@ def match_evaluation_history(
     if not project:
         return error_response("项目不存在", code=404, status_code=404)
     try:
-        try:
-            evaluation_history_service.backfill_from_existing_completed_tasks(db, project_id=project_id)
-        except Exception:
-            logger.exception("历史匹配前补录失败（已忽略） project_id=%s", project_id)
-            try:
-                db.rollback()
-            except Exception:
-                pass
         selected = {}
         if llm_model_id:
             selected["llm"] = llm_model_id
@@ -238,7 +218,7 @@ def get_evaluation_history_artifacts(
                     "total": 0,
                 }
             )
-        primary = artifacts[0]
+        primary = next((item for item in artifacts if item.artifact_type == "parse_summary"), artifacts[0])
         meta = {}
         try:
             import json as _json

@@ -110,6 +110,7 @@ class ChunkService:
         file_id: int,
         result_json_path: str,
         strategy: dict | None = None,
+        version_key: str | None = None,
     ) -> tuple[list[dict], Path]:
         result_path = Path(result_json_path)
         pages, source = self._load_pages(result_path, file_id=file_id)
@@ -143,7 +144,7 @@ class ChunkService:
             len(chunks),
             preview.replace("\n", " "),
         )
-        output_path = result_path.parent / "chunks.json"
+        output_path = result_path.parent / (f"chunks-{version_key}.json" if version_key else "chunks.json")
         self.write_chunks_file(project_id, file_id, chunks, output_path)
         return chunks, output_path
 
@@ -1248,12 +1249,13 @@ class ChunkService:
         )
         return result
 
-    def persist_file_chunks(self, db: Session, uploaded_file: UploadedFile, chunks: list[dict]) -> int:
+    def persist_file_chunks(self, db: Session, uploaded_file: UploadedFile, chunks: list[dict], *, version_key=None) -> int:
         for chunk in chunks:
             db.add(
                 DocumentChunk(
                     project_id=uploaded_file.project_id,
                     file_id=uploaded_file.id,
+                    version_key=version_key,
                     chunk_index=chunk["chunk_index"],
                     title=chunk["title"],
                     title_path=chunk["title_path"],
@@ -1283,6 +1285,10 @@ class ChunkService:
         selection_hash: str | None = None,
     ) -> dict:
         try:
+            if db.query(DocumentChunk.id).filter(
+                DocumentChunk.file_id == uploaded_file.id, DocumentChunk.version_key.isnot(None),
+            ).first():
+                raise ValueError("已有评标引用版本化切片，请在评标工作台重新选择切片策略")
             cleanup = self.clear_file_chunks_and_downstream(
                 db,
                 uploaded_file.id,

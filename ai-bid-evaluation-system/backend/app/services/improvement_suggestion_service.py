@@ -24,6 +24,7 @@ from app.services.evaluation_history_service import evaluation_history_service
 from app.services.llm_client import llm_client
 from app.services.model_registry import CATEGORY_LLM, get_model, list_models_by_category, normalize_display_name
 from app.services.model_runtime import use_llm_model
+from app.services.score_policy import classify
 from app.utils.json_utils import json_dumps_safe
 
 logger = logging.getLogger(__name__)
@@ -311,7 +312,12 @@ class ImprovementSuggestionService:
         return selected_model_id
 
     def list_leaf_score_item_ids(self, run: EvaluationHistoryRun) -> list[int]:
-        """Return unique leaf score_item_ids from the history snapshot (all Excel leaves)."""
+        """Skip unscored placeholders while supporting legacy snapshots containing IDs only."""
+        def eligible(item):
+            if "score_status" not in item and "suggested_score" not in item:
+                return True
+            return classify(item)[0] == "scored"
+
         snapshot = evaluation_history_service._load_json(run.results_snapshot_json, {}) or {}
         ids: list[int] = []
         seen: set[int] = set()
@@ -327,9 +333,10 @@ class ImprovementSuggestionService:
             if score_item_id <= 0 or score_item_id in seen:
                 continue
             seen.add(score_item_id)
-            ids.append(score_item_id)
+            if eligible(item):
+                ids.append(score_item_id)
 
-        if ids:
+        if seen:
             return ids
 
         def _walk(nodes: list[Any]) -> None:
@@ -348,7 +355,7 @@ class ImprovementSuggestionService:
                         score_item_id = int(raw)
                     except (TypeError, ValueError):
                         score_item_id = 0
-                    if score_item_id > 0 and score_item_id not in seen:
+                    if score_item_id > 0 and score_item_id not in seen and eligible(node.get("ai_score_result") or node):
                         seen.add(score_item_id)
                         ids.append(score_item_id)
                 if children:
@@ -701,12 +708,21 @@ class ImprovementSuggestionService:
         Uses bounded concurrency. Always passes explicit model_id with allow_fallback=False
         inside each worker. Never mutates AI snapshots or human review data.
         """
-        selected_model_id = self.validate_model_id(model_id)
         run = evaluation_history_service.get_run(db, project_id, history_run_id)
         if not run:
             raise ValueError("历史评标记录不存在")
 
         score_item_ids = self.list_leaf_score_item_ids(run)
+        if not score_item_ids:
+            progress = {
+                "status": "completed", "total": 0, "completed": 0, "percent": 100,
+                "message": "没有可计分项，已跳过自动补强建议，请人工复核",
+                "failed_count": 0, "success_count": 0, "failed_items": [],
+            }
+            if progress_callback:
+                progress_callback(progress)
+            return {"history_run_id": history_run_id, "score_item_ids": [], "processed": 0, "progress": progress}
+        selected_model_id = self.validate_model_id(model_id)
         existing = {
             int(row.score_item_id): row
             for row in db.query(HistoryImprovementSuggestion)
@@ -761,7 +777,7 @@ class ImprovementSuggestionService:
             }
         )
         if not pending_ids:
-            final = _emit({"status": initial.get("status") or "completed"})
+            final = _emit({"status": "completed"})
             return {
                 "history_run_id": history_run_id,
                 "model_id": selected_model_id,

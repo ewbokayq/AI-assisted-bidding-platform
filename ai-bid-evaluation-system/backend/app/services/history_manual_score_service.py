@@ -21,6 +21,9 @@ EVIDENCE_VERIFY_STATUSES = {"unchecked", "supported", "insufficient"}
 RISK_VERIFY_STATUSES = {"unchecked", "ignored", "confirmed"}
 
 
+from app.services.score_policy import public_result
+
+
 class HistoryManualScoreService:
     def list_for_run(self, db: Session, history_run_id: int) -> list[HistoryManualScore]:
         return (
@@ -306,7 +309,7 @@ class HistoryManualScoreService:
             row = dict(item)
             score_item_id = int(row.get("score_item_id") or 0)
             # Preserve AI suggested score; do not let snapshot-time live confirm pollute history manual state.
-            row["suggested_score"] = row.get("suggested_score")
+            row = public_result(row)
             manual = manual_map.get(score_item_id)
             if manual and self._is_scored(manual):
                 row["final_score"] = manual.get("final_score")
@@ -336,7 +339,7 @@ class HistoryManualScoreService:
                     item["children"] = patch_tree(children)
                 score_item_id = int(item.get("score_item_id") or 0)
                 manual = manual_map.get(score_item_id) if score_item_id else None
-                ai = dict(item.get("ai_score_result") or {})
+                ai = public_result(dict(item["ai_score_result"])) if item.get("ai_score_result") else {}
                 if manual and self._is_scored(manual):
                     ai["final_score"] = manual.get("final_score")
                     ai["review_status"] = manual.get("review_status")

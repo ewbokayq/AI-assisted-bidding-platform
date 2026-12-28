@@ -379,12 +379,14 @@ class ReviewWorkbenchService:
         ai_total = Decimal("0")
         final_total = Decimal("0")
         risk_count = 0
+        from app.services.score_policy import classify
         for item in score_results:
-            ai_total += Decimal(str(item.suggested_score or 0))
+            _, score = classify({"score_status": item.score_status, "suggested_score": item.suggested_score})
+            ai_total += score or Decimal("0")
             if item.final_score is not None:
                 final_total += Decimal(str(item.final_score))
             else:
-                final_total += Decimal(str(item.suggested_score or 0))
+                final_total += score or Decimal("0")
             if item.risk_warning and str(item.risk_warning).strip():
                 risk_count += 1
         return {
@@ -411,11 +413,23 @@ class ReviewWorkbenchService:
         if bid_file_ids:
             query = query.filter(EvidenceCandidate.bid_file_id.in_(bid_file_ids))
         candidates = query.all()
-        return [self._serialize_evidence(db, candidate) for candidate in candidates]
+        return self.serialize_evidences(db, candidates)
 
-    def _serialize_evidence(self, db: Session, candidate: EvidenceCandidate) -> dict:
-        bid_file = db.query(UploadedFile).filter(UploadedFile.id == candidate.bid_file_id).first()
-        chunk = db.query(DocumentChunk).filter(DocumentChunk.id == candidate.chunk_id).first()
+    def serialize_evidences(self, db: Session, candidates: list[EvidenceCandidate]) -> list[dict]:
+        if not candidates:
+            return []
+        ids = {item.bid_file_id for item in candidates}
+        files = {f.id: f for f in db.query(UploadedFile).filter(UploadedFile.id.in_(ids))}
+        results = []
+        for start in range(0, len(candidates), 500):
+            batch = candidates[start:start + 500]
+            chunk_ids = {item.chunk_id for item in batch}
+            chunks = {c.id: c for c in db.query(DocumentChunk).filter(DocumentChunk.id.in_(chunk_ids))}
+            results.extend(self._serialize_evidence(item, files.get(item.bid_file_id), chunks.get(item.chunk_id))
+                           for item in batch)
+        return results
+
+    def _serialize_evidence(self, candidate, bid_file, chunk) -> dict:
         evidence_text = (candidate.evidence_text or "").strip()
         if not evidence_text and chunk:
             evidence_text = (chunk.content or chunk.title_path or "").strip()

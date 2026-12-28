@@ -1,3 +1,38 @@
+import {
+  formatStepErrorDetail,
+  sortImprovementFailedItems
+} from '../utils/evaluationFailure'
+import {
+  buildHistoryStepViewMeta
+} from '../utils/historyStepView'
+import {
+  normalizeTableForPreview
+} from '../utils/tablePreview'
+import {
+  confidenceLevelText,
+  confidenceTagType,
+  formatSize,
+  parseStatusText,
+  parseStatusType,
+  documentTypeText,
+  previewContent,
+  chunkFallbackText,
+  previewEvidence,
+  evidenceFullText,
+  formatEvidencePages,
+  searchMethodText,
+  reviewStatusText,
+  scoreStatusText,
+  scoreStatusType,
+  scoreNodeTypeText,
+  formatSourcePages,
+  workflowStatusText,
+  workflowStatusType,
+  stepStatusText,
+  stepStatusType,
+  stepStatusClass
+} from '../utils/workbenchDisplay'
+import { useWorkbenchPolling } from './useWorkbenchPolling'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -317,7 +352,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   const historyTaskView = ref(null)
   const activeRunningRuns = ref([])
   let historyLoadSeq = 0
-  let historyPollTimer = null
+  let historyRequest = 0
   // Prevent history sync ↔ file/model watchers from looping.
   let historyConfigSyncDepth = 0
   // After user clicks the same history row to deselect, do not auto-rematch that row
@@ -338,7 +373,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   const stepFilePickCandidates = ref([])
   const stepFilePickTitle = ref('')
   let stepFilePickResolver = null
-  let evaluationPollTimer = null
+  let taskRequest = 0
   let evaluationPollInFlight = false
   let evaluationRunInFlight = false
   let evaluationPollWarningShown = false
@@ -777,214 +812,6 @@ export function useProjectWorkbench(projectId, options = {}) {
       }
     })
   })
-
-  const confidenceLevelText = (level) => {
-    const map = { strong: '强相关', medium: '疑似相关', low: '低相关' }
-    return map[level] || level || '-'
-  }
-
-  const confidenceTagType = (level) => {
-    const map = { strong: 'success', medium: 'warning', low: 'info' }
-    return map[level] || 'info'
-  }
-
-  const formatSize = (size) => {
-    if (!size) return '0 B'
-    if (size < 1024) return `${size} B`
-    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-    return `${(size / 1024 / 1024).toFixed(1)} MB`
-  }
-
-  const parseStatusText = (status) => {
-    const statusMap = {
-      not_parsed: '未解析',
-      pending: '待解析',
-      parsing: '解析中',
-      success: '成功',
-      failed: '失败'
-    }
-    return statusMap[status] || '未解析'
-  }
-
-  const parseStatusType = (status) => {
-    const typeMap = {
-      not_parsed: 'info',
-      pending: 'info',
-      parsing: 'warning',
-      success: 'success',
-      failed: 'danger'
-    }
-    return typeMap[status] || 'info'
-  }
-
-  const documentTypeText = (type) => {
-    const typeMap = {
-      electronic_pdf: '电子版PDF',
-      scanned_pdf: '扫描版PDF',
-      mixed_pdf: '混合型PDF'
-    }
-    return typeMap[type] || type || '-'
-  }
-
-  const previewContent = (content) => {
-    if (!content) return '-'
-    return content.length > 120 ? `${content.slice(0, 120)}...` : content
-  }
-
-  const chunkFallbackText = (chunk) => {
-    if (!chunk) return '-'
-    let metadata = chunk.metadata
-    if (!metadata && chunk.metadata_json) {
-      try {
-        metadata = JSON.parse(chunk.metadata_json)
-      } catch {
-        metadata = null
-      }
-    }
-    if (metadata?.is_fallback_section) {
-      return metadata.fallback_reason ? `是（${metadata.fallback_reason}）` : '是'
-    }
-    return '否'
-  }
-
-  const evidenceTextMissingTip = '未返回证据正文，请检查后端 evidence_text 保存逻辑。'
-
-  const getEvidenceText = (row) => row?.evidence_text || row?.content_preview || ''
-
-  const previewEvidence = (row) => {
-    const text = getEvidenceText(row)
-    if (!text) return evidenceTextMissingTip
-    return text.length > 150 ? `${text.slice(0, 150)}...` : text
-  }
-
-  const evidenceFullText = (row) => row?.evidence_text || evidenceTextMissingTip
-
-  const formatEvidencePages = (row) => {
-    if (!row?.page_start && !row?.page_end) return '-'
-    return `${row.page_start || '-'}-${row.page_end || '-'}`
-  }
-
-  const searchMethodText = (method) => {
-    const methodMap = {
-      keyword: '关键词检索',
-      vector: '向量检索',
-      vector_rerank: '向量+精排'
-    }
-    return methodMap[method] || method || '-'
-  }
-
-  const reviewStatusText = (status) => {
-    const statusMap = {
-      pending: '待确认',
-      confirmed: '已确认',
-      adjusted: '已调整'
-    }
-    return statusMap[status] || status || '-'
-  }
-
-  const scoreStatusText = (status) => {
-    const map = {
-      success: '评分完成',
-      success_no_evidence: '未找到有效证据，建议人工复核',
-      parse_failed: 'AI返回格式异常，建议人工复核',
-      model_failed: 'AI模型调用异常，建议人工复核',
-      need_review: '需人工复核'
-    }
-    return map[status] || status || '-'
-  }
-
-  const scoreStatusType = (status) => {
-    const map = {
-      success: 'success',
-      success_no_evidence: 'warning',
-      parse_failed: 'warning',
-      model_failed: 'warning',
-      need_review: 'warning'
-    }
-    return map[status] || 'info'
-  }
-
-  const scoreNodeTypeText = (type) => {
-    const typeMap = { category: '分类', item: '评分项', sub_item: '子项' }
-    return typeMap[type] || type || '-'
-  }
-
-  const formatSourcePages = (row) => {
-    if (!row?.source_page_start && !row?.source_page_end) return '-'
-    return `${row.source_page_start || '-'}-${row.source_page_end || '-'}`
-  }
-
-  const workflowStatusText = (status) => {
-    const map = {
-      not_started: '未开始',
-      pending: '未开始',
-      running: '执行中',
-      awaiting_confirmation: '待确认',
-      completed: '已完成',
-      failed: '已失败',
-      cancelled: '已取消'
-    }
-    return map[status] || status || '未开始'
-  }
-
-  const workflowStatusType = (status) => {
-    const map = {
-      not_started: 'info',
-      pending: 'info',
-      running: 'warning',
-      awaiting_confirmation: 'warning',
-      completed: 'success',
-      failed: 'danger',
-      cancelled: 'info'
-    }
-    return map[status] || 'info'
-  }
-
-  const resolveStepDisplayStatus = (stepOrStatus) => {
-    if (typeof stepOrStatus === 'object' && stepOrStatus?.result?.partial_failure) {
-      return 'partial_failure'
-    }
-    return typeof stepOrStatus === 'object' ? stepOrStatus?.status : stepOrStatus
-  }
-
-  const stepStatusText = (stepOrStatus) => {
-    const status = resolveStepDisplayStatus(stepOrStatus)
-    const map = {
-      pending: '未开始',
-      running: '执行中',
-      success: '成功',
-      waiting_confirmation: '等待人工确认',
-      failed: '失败',
-      partial_failure: '部分失败，需人工处理'
-    }
-    return map[status] || '未开始'
-  }
-
-  const stepStatusType = (stepOrStatus) => {
-    const status = resolveStepDisplayStatus(stepOrStatus)
-    const map = {
-      pending: 'info',
-      running: 'primary',
-      success: 'success',
-      waiting_confirmation: 'warning',
-      failed: 'danger',
-      partial_failure: 'warning'
-    }
-    return map[status] || 'info'
-  }
-
-  const stepStatusClass = (stepOrStatus) => {
-    const status = resolveStepDisplayStatus(stepOrStatus)
-    const map = {
-      pending: 'step-pending',
-      running: 'step-running',
-      success: 'step-success',
-      waiting_confirmation: 'step-partial-failure',
-      failed: 'step-failed',
-      partial_failure: 'step-partial-failure'
-    }
-    return map[status] || 'step-pending'
-  }
 
   const goBack = () => router.push({ name: 'projects' })
 
@@ -1447,127 +1274,6 @@ export function useProjectWorkbench(projectId, options = {}) {
     await showParseResultByFileId(row.id, row.original_filename)
   }
 
-  const columnLettersToIndex = (letters) => {
-    let value = 0
-    const text = String(letters || '').toUpperCase()
-    for (const char of text) {
-      if (char < 'A' || char > 'Z') continue
-      value = value * 26 + (char.charCodeAt(0) - 64)
-    }
-    return value
-  }
-
-  const parseCellRange = (range) => {
-    const matched = String(range || '').toUpperCase().match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/)
-    if (!matched) return null
-    const startCol = columnLettersToIndex(matched[1])
-    const startRow = Number(matched[2])
-    const endCol = columnLettersToIndex(matched[3])
-    const endRow = Number(matched[4])
-    if (!startCol || !startRow || !endCol || !endRow) return null
-    return { startCol, startRow, endCol, endRow }
-  }
-
-  const normalizeTableForPreview = (table) => {
-    const headers = Array.isArray(table?.headers) ? table.headers : []
-    const rows = Array.isArray(table?.rows) ? table.rows : []
-    const mergedCells = Array.isArray(table?.merged_cells) ? table.merged_cells : []
-    const headerRows = headers.map((row) => [...row])
-    const bodyRows = rows
-      .map((row) => {
-        const byCol = {}
-        for (const cell of row?.cells || []) {
-          const col = Number(cell?.col_index || 0)
-          if (col > 0) {
-            byCol[col] = {
-              value: String(cell?.value || ''),
-              images: Array.isArray(cell?.images) ? cell.images : []
-            }
-          }
-        }
-        return {
-          rowIndex: Number(row?.row_index || 0),
-          byCol
-        }
-      })
-      .sort((a, b) => a.rowIndex - b.rowIndex)
-
-    let maxCol = 1
-    for (const hr of headerRows) maxCol = Math.max(maxCol, hr.length)
-    for (const row of bodyRows) {
-      for (const colKey of Object.keys(row.byCol)) {
-        maxCol = Math.max(maxCol, Number(colKey))
-      }
-    }
-    for (const merged of mergedCells) {
-      const parsed = parseCellRange(merged?.range)
-      if (parsed) maxCol = Math.max(maxCol, parsed.endCol)
-    }
-
-    const displayRows = []
-    for (const hr of headerRows) {
-      const values = Array.from({ length: maxCol }, (_, idx) => String(hr[idx] || ''))
-      displayRows.push({
-        kind: 'header',
-        sourceRowNo: displayRows.length + 1,
-        cells: values.map((value, colIdx) => ({
-          value,
-          colIndex: colIdx + 1,
-          hidden: false,
-          rowspan: 1,
-          colspan: 1
-        }))
-      })
-    }
-    for (const row of bodyRows) {
-      displayRows.push({
-        kind: 'body',
-        sourceRowNo: row.rowIndex || null,
-        cells: Array.from({ length: maxCol }, (_, colIdx) => {
-          const cellData = row.byCol[colIdx + 1] || { value: '' }
-          return {
-            value: String(cellData.value || ''),
-            colIndex: colIdx + 1,
-            hidden: false,
-            rowspan: 1,
-            colspan: 1
-          }
-        })
-      })
-    }
-
-    const sourceRowToDisplay = new Map()
-    displayRows.forEach((row, idx) => {
-      if (row.sourceRowNo != null) sourceRowToDisplay.set(Number(row.sourceRowNo), idx + 1)
-    })
-
-    for (const merged of mergedCells) {
-      const parsed = parseCellRange(merged?.range)
-      if (!parsed) continue
-      const startDisplayRow = sourceRowToDisplay.get(parsed.startRow)
-      const endDisplayRow = sourceRowToDisplay.get(parsed.endRow)
-      if (!startDisplayRow || !endDisplayRow) continue
-      if (startDisplayRow < 1 || endDisplayRow > displayRows.length || parsed.startCol > maxCol) continue
-      const anchor = displayRows[startDisplayRow - 1]?.cells?.[parsed.startCol - 1]
-      if (!anchor) continue
-      anchor.rowspan = Math.max(1, endDisplayRow - startDisplayRow + 1)
-      anchor.colspan = Math.max(1, parsed.endCol - parsed.startCol + 1)
-      for (let r = startDisplayRow; r <= endDisplayRow; r += 1) {
-        for (let c = parsed.startCol; c <= parsed.endCol; c += 1) {
-          if (r === startDisplayRow && c === parsed.startCol) continue
-          const cell = displayRows[r - 1]?.cells?.[c - 1]
-          if (cell) cell.hidden = true
-        }
-      }
-    }
-
-    return {
-      ...table,
-      previewRows: displayRows,
-      previewColCount: maxCol
-    }
-  }
-
   const copyTableJson = async (table) => {
     const text = JSON.stringify(table?.structured_table_json || table, null, 2)
     try {
@@ -1619,7 +1325,9 @@ export function useProjectWorkbench(projectId, options = {}) {
     chunksDialogVisible.value = true
     chunksLoading.value = true
     try {
-      const result = await getFileChunks(row.id)
+      const task = evaluationTask.value
+      const belongsToTask = [...(task?.tender_file_ids || []), ...(task?.bid_file_ids || [])].includes(row.id)
+      const result = await getFileChunks(row.id, belongsToTask ? task.selection_hash : undefined)
       chunks.value = result.data || []
     } finally {
       chunksLoading.value = false
@@ -2319,7 +2027,10 @@ export function useProjectWorkbench(projectId, options = {}) {
       const result = await scoreProject(projectId)
       const failedItems = result.data?.failed_items || []
       const failedCount = failedItems.length
-      if (failedCount > 0) {
+      const pendingCount = result.data?.pending_count || 0
+      if (pendingCount > 0) {
+        ElMessage.warning('待复核 ' + pendingCount + ' 项，评分失败 ' + failedCount + ' 项，请人工核对')
+      } else if (failedCount > 0) {
         const successCount = result.data?.success_count ?? (result.data?.total || 0) - failedCount
         ElMessage.warning(
           `部分失败，需人工处理：成功 ${successCount} 项，失败 ${failedCount} 项。可点击「查看失败明细」查看详情。`
@@ -2590,23 +2301,17 @@ export function useProjectWorkbench(projectId, options = {}) {
     await fetchEvaluationTask({ silent: true })
   }
 
-  const stopHistoryPolling = () => {
-    if (!historyPollTimer) return
-    window.clearInterval(historyPollTimer)
-    historyPollTimer = null
-  }
-
-  const startHistoryPolling = () => {
-    if (historyPollTimer) return
-    historyPollTimer = window.setInterval(() => {
-      loadEvaluationHistory({ silent: true, refreshSelected: true })
-    }, 2500)
-  }
+  const { start: startHistoryPolling, stop: stopHistoryPolling } = useWorkbenchPolling(
+    () => loadEvaluationHistory({ silent: true, refreshSelected: true }), 2500
+  )
 
   const loadEvaluationHistory = async ({ silent = true, refreshSelected = false } = {}) => {
+    const request = ++historyRequest
+    const selection = historyLoadSeq
     evaluationHistoryLoading.value = !silent
     try {
       const result = await listEvaluationHistory(projectId, { silent })
+      if (request !== historyRequest) return
       const groups = result.data?.groups || []
       const items = result.data?.items || []
       evaluationHistoryGroups.value = groups
@@ -2622,6 +2327,7 @@ export function useProjectWorkbench(projectId, options = {}) {
       } else {
         stopHistoryPolling()
       }
+      if (selection !== historyLoadSeq) return
       if (refreshSelected && selectedHistoryRunId.value) {
         try {
           const detailResult = await getEvaluationHistoryDetail(
@@ -2629,6 +2335,7 @@ export function useProjectWorkbench(projectId, options = {}) {
             selectedHistoryRunId.value,
             { silent: true }
           )
+          if (request !== historyRequest || selection !== historyLoadSeq) return
           const detail = detailResult.data || {}
           const ctx = detail.context || {}
           historyTaskView.value = {
@@ -2658,6 +2365,7 @@ export function useProjectWorkbench(projectId, options = {}) {
           /* keep previous view */
         }
       }
+      if (request !== historyRequest || selection !== historyLoadSeq) return
       const knownIds = new Set()
       for (const item of evaluationHistoryItems.value) {
         knownIds.add(item.history_run_id)
@@ -2687,6 +2395,7 @@ export function useProjectWorkbench(projectId, options = {}) {
             previous = null
           }
         }
+        if (request !== historyRequest || selection !== historyLoadSeq) return
         const previousModels =
           previous?.model_selection?.effective || previous?.model_selection?.selected || {}
         const previousFingerprint = ['llm', 'document_parse', 'embedding', 'reranker']
@@ -2726,12 +2435,13 @@ export function useProjectWorkbench(projectId, options = {}) {
         }
       }
     } catch (error) {
+      if (request !== historyRequest) return
       evaluationHistoryError.value = '历史评标记录加载失败'
       if (!silent) {
         ElMessage.warning(evaluationHistoryError.value)
       }
     } finally {
-      evaluationHistoryLoading.value = false
+      if (request === historyRequest) evaluationHistoryLoading.value = false
     }
   }
 
@@ -2978,7 +2688,11 @@ export function useProjectWorkbench(projectId, options = {}) {
   }
 
   const confirmAIScore = async (row) => {
-    const finalScore = row.final_score || row.suggested_score
+    if (row.suggested_score == null) {
+      ElMessage.warning('该项没有有效的 AI 建议分，请手动评分')
+      return
+    }
+    const finalScore = row.final_score ?? row.suggested_score
     const result = await confirmScoreResult(row.id, {
       final_score: finalScore,
       review_status: 'confirmed',
@@ -2994,9 +2708,9 @@ export function useProjectWorkbench(projectId, options = {}) {
       const result = await ElMessageBox.prompt('请输入人工最终确认分', '调整分数', {
         confirmButtonText: '保存',
         cancelButtonText: '取消',
-        inputValue: row.final_score || row.suggested_score,
+        inputValue: row.final_score ?? row.suggested_score ?? '',
         inputPattern: /^-?\d+(\.\d{1,2})?$/,
-        inputErrorMessage: '请输入非负数字，最多两位小数'
+        inputErrorMessage: '请输入数字，最多两位小数'
       })
       value = result.value
     } catch {
@@ -3042,8 +2756,13 @@ export function useProjectWorkbench(projectId, options = {}) {
     if (isPolling) {
       evaluationPollInFlight = true
     }
+    const request = ++taskRequest
+    const selection = () => JSON.stringify([
+      selectedTenderFileIds.value, selectedBidFileIds.value, evaluationModelSelection.value
+    ])
     try {
       pruneEvaluationFileSelection()
+      const key = selection()
       const previousStatus = liveEvaluationRawStatus.value
       const result = await getEvaluationTask(
         projectId,
@@ -3054,6 +2773,7 @@ export function useProjectWorkbench(projectId, options = {}) {
         },
         { silent: silent || isPolling, skipErrorToast: silent || isPolling }
       )
+      if (request !== taskRequest || key !== selection()) return
       evaluationTask.value = result.data
       if (evaluationTask.value) {
         rememberExecutionProgress(evaluationTask.value)
@@ -3081,6 +2801,7 @@ export function useProjectWorkbench(projectId, options = {}) {
       }
     } catch (error) {
       if (!isRequestCanceled(error)) {
+        if (request !== taskRequest) return
         logRequestError(error, isPolling ? '评标状态轮询失败' : '获取评标状态失败')
         if (isPolling && (evaluationRawStatus.value === 'running' || evaluationTask.value?.status === 'running')) {
           if (!evaluationPollWarningShown) {
@@ -3099,18 +2820,9 @@ export function useProjectWorkbench(projectId, options = {}) {
     }
   }
 
-  const startEvaluationPolling = () => {
-    if (evaluationPollTimer) return
-    evaluationPollTimer = window.setInterval(() => {
-      fetchEvaluationTask({ silent: true, isPolling: true })
-    }, 2000)
-  }
-
-  const stopEvaluationPolling = () => {
-    if (!evaluationPollTimer) return
-    window.clearInterval(evaluationPollTimer)
-    evaluationPollTimer = null
-  }
+  const { start: startEvaluationPolling, stop: stopEvaluationPolling } = useWorkbenchPolling(
+    () => fetchEvaluationTask({ silent: true, isPolling: true }), 2000
+  )
 
   const resetEvaluationDemoStats = (tenderCount = 0, bidCount = 0) => {
     evaluationDemoStats.value = {
@@ -3516,6 +3228,7 @@ export function useProjectWorkbench(projectId, options = {}) {
         selectedBidFileIds.value,
         { historyRunId: liveHistoryRunId.value || selectedHistoryRunId.value || null }
       )
+      ++taskRequest
       evaluationTask.value = result.data
       syncEvaluationFileSelection()
       ElMessage.success(result.message || '已重新执行')
@@ -3556,113 +3269,6 @@ export function useProjectWorkbench(projectId, options = {}) {
     const liveId = liveHistoryRunId.value
     return Boolean(liveId && Number(liveId) === Number(selectedHistoryRunId.value))
   })
-
-  const buildHistoryStepViewMeta = (view, step) => {
-    const payload = view?.payload || {}
-    const stepName = step?.name || view?.step?.name || view?.step_key || step?.key
-    const fields = []
-    const pushField = (label, value) => {
-      if (value == null || value === '') return
-      fields.push({ label, value: String(value) })
-    }
-    pushField('数据来源', view?.data_source)
-    if (view?.step_key === 'vector_index') {
-      pushField('索引数量', payload.indexed_count)
-      pushField('Embedding模型', payload.embedding_model)
-    }
-    if (view?.step_key === 'reranker_search') {
-      pushField('证据条数', payload.evidence_count)
-      pushField('Reranker模型', payload.reranker_model)
-    }
-    if (view?.step_key === 'generate_chunks') {
-      const result = payload.result || {}
-      pushField('招标切片数', result.tender_chunk_count)
-      pushField('投标切片数', result.bid_chunk_count)
-      pushField('切片总数', result.chunk_count || result.total_chunk_count)
-    }
-    if (view?.step_key === 'parse_files') {
-      const parsed = payload.parsed_files || payload.result?.parsed_files || []
-      pushField('解析文件数', Array.isArray(parsed) ? parsed.length : null)
-      pushField('招标已解析', payload.result?.tender_parsed_count)
-      pushField('投标已解析', payload.result?.bid_parsed_count)
-    }
-    if (view?.step_key === 'extract_score_rules') {
-      pushField('评分项数量', payload.item_count ?? payload.result?.item_count)
-    }
-    if (view?.step_key === 'improvement_suggestions') {
-      const progress = payload.improvement_progress || {}
-      pushField('生成模型', payload.llm_model)
-      pushField('成功项', progress.success_count ?? payload.result?.success_count)
-      pushField('失败项', progress.failed_count ?? payload.result?.failed_count)
-      pushField('总计', progress.total ?? payload.result?.total)
-    }
-    if (view?.step_key === 'generate_report') {
-      pushField('Excel', payload.excel_name)
-      pushField('Word', payload.word_name)
-      pushField('Excel文件存在', payload.excel_file_exists == null ? null : payload.excel_file_exists ? '是' : '否')
-      pushField('Word文件存在', payload.word_file_exists == null ? null : payload.word_file_exists ? '是' : '否')
-    }
-
-    let rows = []
-    let rowColumns = []
-    if (view?.step_key === 'parse_files') {
-      rows = (payload.parsed_files || payload.result?.parsed_files || []).map((item) => ({
-        file_id: item.file_id ?? item.id,
-        file_name: item.file_name || item.original_filename || `文件#${item.file_id || item.id || ''}`,
-        file_type: item.file_type || '—',
-        parse_status: item.parse_status || item.status || '—',
-        error: item.error || item.error_message || ''
-      }))
-      rowColumns = [
-        { prop: 'file_name', label: '文件', minWidth: 180 },
-        { prop: 'file_type', label: '类型', minWidth: 80 },
-        { prop: 'parse_status', label: '解析状态', minWidth: 100 },
-        { prop: 'error', label: '错误', minWidth: 160 }
-      ]
-    }
-
-    const footerActions = []
-    if (view?.step_key === 'generate_report' && payload.can_download_via_api) {
-      footerActions.push({ key: 'excel', label: '下载Excel', type: 'primary' })
-      footerActions.push({ key: 'word', label: '下载Word', type: 'primary' })
-    }
-    if (view?.step_key === 'improvement_suggestions') {
-      footerActions.push({ key: 'open_results', label: '打开评分结果预览', type: 'primary' })
-    }
-    if (view?.step_key === 'ai_score' && view?.view_available) {
-      footerActions.push({ key: 'open_ai_score', label: '打开AI评分详情', type: 'primary' })
-    }
-
-    let jsonText = ''
-    if (
-      ['parse_files', 'generate_chunks', 'vector_index', 'improvement_suggestions', 'generate_report'].includes(
-        view?.step_key
-      )
-    ) {
-      const dump = payload.result || payload.error_detail || payload
-      try {
-        jsonText = JSON.stringify(dump, null, 2)
-      } catch {
-        jsonText = ''
-      }
-    }
-
-    return {
-      display_no: view?.display_no,
-      run_instance_id: view?.run_instance_id,
-      step_key: view?.step_key || step?.key,
-      step_name: stepName,
-      status: payload.status || step?.status || view?.step?.status,
-      message: payload.message || step?.message,
-      detail_note: payload.detail_note,
-      unavailable_reason: view?.view_available ? null : view?.unavailable_reason,
-      fields,
-      rows,
-      rowColumns,
-      footerActions,
-      jsonText
-    }
-  }
 
   const showHistoryStepSummaryDialog = (view, step) => {
     historyStepViewTitle.value = `历史步骤：${step?.name || view?.step?.name || step?.key || ''}`
@@ -3981,109 +3587,6 @@ export function useProjectWorkbench(projectId, options = {}) {
       if (!silent) ElMessage.warning('加载补强建议失败明细失败')
       return null
     }
-  }
-
-  const formatImprovementFailedItem = (item, index) => {
-    if (!item || typeof item !== 'object') return ''
-    const lines = [
-      `--- 失败项 ${index + 1}：${item.item_name || `评分项#${item.score_item_id || '?'}`} ---`,
-      item.tender_filename ? `所属文件：${item.tender_filename}` : '',
-      item.section_path || item.category
-        ? `所属章节：${item.section_path || item.category}`
-        : '',
-      item.score_item_id != null ? `评分项ID：${item.score_item_id}` : '',
-      '状态：AI补强建议生成失败',
-      item.error_category_label || item.error_category
-        ? `失败类别：${item.error_category_label || item.error_category}`
-        : '',
-      `失败原因：${item.error_message || item.error || '生成失败，详细原因未记录'}`,
-      item.model_label || item.model_id ? `实际模型：${item.model_label || item.model_id}` : '',
-      item.retry_count != null ? `重试次数：${item.retry_count}` : '',
-      item.failed_at ? `失败时间：${item.failed_at}` : '',
-      item.score_rule ? `评分规则：${String(item.score_rule).slice(0, 200)}${String(item.score_rule).length > 200 ? '…' : ''}` : ''
-    ]
-    return lines.filter(Boolean).join('\n')
-  }
-
-  const formatFailedScoreItem = (item) => {
-    if (!item || typeof item !== 'object') return ''
-    // Improvement-enriched payload (has error_category / tender_filename / generation_status)
-    if (
-      item.error_category ||
-      item.tender_filename ||
-      item.generation_status === 'failed' ||
-      item.error_category_label
-    ) {
-      return formatImprovementFailedItem(item, 0).replace(/^--- 失败项 1：/, '评分项：')
-    }
-    const lines = [
-      item.score_item_id != null ? `score_item_id: ${item.score_item_id}` : '',
-      item.item_name ? `item_name: ${item.item_name}` : '',
-      item.max_score != null ? `max_score: ${item.max_score}` : 'max_score: (空)',
-      item.score_rule ? `score_rule: ${item.score_rule}` : '',
-      item.evidence_count != null ? `evidence_count: ${item.evidence_count}` : '',
-      item.valid_evidence_count != null ? `valid_evidence_count: ${item.valid_evidence_count}` : '',
-      item.llm_request_sent != null
-        ? `llm_request_sent: ${item.llm_request_sent ? '是' : '否'}`
-        : '',
-      item.json_parse_error ? `json_parse_error: ${item.json_parse_error}` : '',
-      item.error ? `error: ${item.error}` : '',
-      item.llm_response ? `llm_response:\n${item.llm_response}` : '',
-      item.traceback_summary ? `traceback:\n${item.traceback_summary}` : ''
-    ].filter(Boolean)
-    return lines.join('\n')
-  }
-
-  const formatStepErrorDetail = (detail, { improvementMode = false } = {}) => {
-    if (!detail || typeof detail !== 'object') return ''
-    const failedItems = detail.failed_items
-    if (Array.isArray(failedItems) && failedItems.length) {
-      const blocks = failedItems.map((item, index) =>
-        improvementMode || item.error_category || item.tender_filename
-          ? formatImprovementFailedItem(item, index)
-          : [`--- 失败项 ${index + 1}：${item.item_name || '未知评分项'} ---`, formatFailedScoreItem(item)].join(
-              '\n'
-            )
-      )
-      const summaryParts = []
-      if (detail.summary) summaryParts.push(`摘要：${detail.summary}`)
-      if (detail.total != null) summaryParts.push(`总评分项：${detail.total}`)
-      if (detail.success_count != null) summaryParts.push(`生成成功：${detail.success_count}`)
-      if (detail.failed_count != null) summaryParts.push(`生成失败：${detail.failed_count}`)
-      if (detail.pending_count != null) summaryParts.push(`未处理/进行中：${detail.pending_count}`)
-      const summary = summaryParts.length ? `${summaryParts.join('\n')}\n\n` : ''
-      return summary + blocks.join('\n\n')
-    }
-    const lines = [
-      detail.file_id != null ? `file_id: ${detail.file_id}` : '',
-      detail.original_filename ? `original_filename: ${detail.original_filename}` : '',
-      detail.file_path ? `file_path: ${detail.file_path}` : '',
-      detail.file_ext != null ? `file_ext: ${detail.file_ext}` : '',
-      detail.resolved_suffix ? `resolved_suffix: ${detail.resolved_suffix}` : '',
-      detail.file_exists != null ? `file_exists: ${detail.file_exists}` : '',
-      detail.parse_status ? `parse_status: ${detail.parse_status}` : '',
-      detail.parser ? `parser: ${detail.parser}` : '',
-      detail.error_message ? `error_message: ${detail.error_message}` : '',
-      detail.parsed_document_error ? `parsed_document_error: ${detail.parsed_document_error}` : '',
-      detail.json_path ? `json_path: ${detail.json_path}` : '',
-      detail.json_exists != null ? `json_exists: ${detail.json_exists}` : '',
-      detail.traceback_summary ? `traceback:\n${detail.traceback_summary}` : ''
-    ].filter(Boolean)
-    return lines.join('\n')
-  }
-
-  const sortImprovementFailedItems = (items) => {
-    const list = Array.isArray(items) ? [...items] : []
-    list.sort((a, b) => {
-      const fileA = String(a?.tender_filename || a?.tender_file_id || '')
-      const fileB = String(b?.tender_filename || b?.tender_file_id || '')
-      if (fileA !== fileB) return fileA.localeCompare(fileB, 'zh')
-      const idA = Number(a?.score_item_id || 0)
-      const idB = Number(b?.score_item_id || 0)
-      if (idA && idB && idA !== idB) return idA - idB
-      return String(a?.item_name || '').localeCompare(String(b?.item_name || ''), 'zh')
-    })
-    return list
   }
 
   const openImprovementDiagnosisFromItem = async (item, { historyRunId = null } = {}) => {
@@ -4526,6 +4029,10 @@ export function useProjectWorkbench(projectId, options = {}) {
   })
 
   onUnmounted(() => {
+    ++taskRequest
+    ++historyRequest
+    ++historyLoadSeq
+    stopHistoryPolling()
     stopEvaluationPolling()
   })
 

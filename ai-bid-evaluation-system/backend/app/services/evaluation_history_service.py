@@ -10,8 +10,10 @@ from typing import Any
 
 from sqlalchemy import func, text
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
+from app.services.score_policy import public_result
+from app.workflow.lifecycle import ACTIVE as ACTIVE_HISTORY_STATUSES, TERMINAL as TERMINAL_HISTORY_STATUSES
 from app.models.ai_score_result import AIScoreResult
 from app.models.evaluation_history_run import EvaluationHistoryRun
 from app.models.evaluation_task import EvaluationTask
@@ -38,19 +40,6 @@ STEP_PHASE_LABELS = {
     "ai_score": "AI评分中",
     "improvement_suggestions": "AI补强建议生成中",
     "generate_report": "报告生成中",
-}
-
-ACTIVE_HISTORY_STATUSES = {
-    "queued",
-    "running",
-    "awaiting_confirmation",
-    "interrupted",
-}
-TERMINAL_HISTORY_STATUSES = {
-    "completed",
-    "partial_failed",
-    "failed",
-    "cancelled",
 }
 
 
@@ -121,6 +110,7 @@ class EvaluationHistoryService:
             "run_instance_id": run_instance_id,
             "model_selection": model_selection,
             "accepted_at": now.isoformat(),
+            "parent_history_run_id": self._load_json(task.context_json, {}).get("parent_history_run_id"),
         }
         run = EvaluationHistoryRun(
             project_id=task.project_id,
@@ -151,6 +141,7 @@ class EvaluationHistoryService:
         )
         db.add(run)
         db.flush()
+        evaluation_artifact_store.inherit_upstream(db, run, context_snapshot["parent_history_run_id"], step_list)
 
         context = self._load_json(task.context_json, {})
         context["history_run_id"] = run.id
@@ -233,7 +224,11 @@ class EvaluationHistoryService:
         elif task_status == "completed":
             improvement = self._find_step(steps, "improvement_suggestions") or {}
             result = improvement.get("result") if isinstance(improvement.get("result"), dict) else {}
-            if result.get("partial_failure"):
+            scoring = self._find_step(steps, "ai_score") or {}
+            if (scoring.get("result") or {}).get("partial_failure"):
+                run.status = "partial_failed"
+                run.phase_message = "部分评分失败，请人工复核"
+            elif result.get("partial_failure"):
                 run.status = "partial_failed"
                 run.phase_message = "评标已完成 · 部分建议失败"
             else:
@@ -262,6 +257,10 @@ class EvaluationHistoryService:
             if not run.started_at:
                 run.started_at = datetime.now()
 
+        if run.status in TERMINAL_HISTORY_STATUSES or run.status == "awaiting_confirmation":
+            run.worker_id = run.lease_expires_at = None
+            if run.status in TERMINAL_HISTORY_STATUSES:
+                run.finished_at = run.finished_at or datetime.now()
         if error_message:
             run.error_message = error_message
         if error_step_key:
@@ -466,6 +465,8 @@ class EvaluationHistoryService:
                 "word_name": context.get("word_name"),
                 "run_instance_id": run_instance_id,
                 "step_artifacts": step_artifacts,
+                "chunk_versions": context.get("chunk_versions"),
+                "parent_history_run_id": context.get("parent_history_run_id"),
             },
             ensure_ascii=False,
         )
@@ -701,9 +702,18 @@ class EvaluationHistoryService:
         )
         return run
 
+    @staticmethod
+    def _summaries(db: Session):
+        return db.query(EvaluationHistoryRun).options(
+            defer(EvaluationHistoryRun.results_snapshot_json),
+            defer(EvaluationHistoryRun.context_snapshot_json),
+            defer(EvaluationHistoryRun.steps_json),
+            defer(EvaluationHistoryRun.frozen_model_selection_json),
+        )
+
     def list_project_history(self, db: Session, project_id: int) -> list[dict]:
         rows = (
-            db.query(EvaluationHistoryRun)
+            self._summaries(db)
             .filter(EvaluationHistoryRun.project_id == project_id)
             .order_by(EvaluationHistoryRun.finished_at.desc(), EvaluationHistoryRun.id.desc())
             .all()
@@ -722,7 +732,7 @@ class EvaluationHistoryService:
         latest_per_model_config: bool = True,
     ) -> dict[str, Any]:
         rows = (
-            db.query(EvaluationHistoryRun)
+            self._summaries(db)
             .filter(EvaluationHistoryRun.project_id == project_id)
             .order_by(
                 EvaluationHistoryRun.id.desc(),
@@ -976,7 +986,7 @@ class EvaluationHistoryService:
         # Include running / failed / completed — auto-match must bind the latest
         # execution for the files+model combo, not only old completed successes.
         rows = (
-            db.query(EvaluationHistoryRun)
+            self._summaries(db)
             .filter(EvaluationHistoryRun.project_id == project_id)
             .order_by(EvaluationHistoryRun.id.desc())
             .all()
@@ -1187,7 +1197,7 @@ class EvaluationHistoryService:
         if status == "completed":
             return "已完成评标"
         if status == "partial_failed":
-            return "评标已完成 · 部分建议失败"
+            return getattr(run, "phase_message", None) or "部分评标步骤失败"
         if status == "failed":
             return "执行失败"
         if status == "interrupted":
@@ -1717,7 +1727,7 @@ class EvaluationHistoryService:
         run_total = None
         if db is not None:
             peer_rows = (
-                db.query(EvaluationHistoryRun)
+                self._summaries(db)
                 .filter(EvaluationHistoryRun.project_id == run.project_id)
                 .all()
             )
@@ -2025,20 +2035,24 @@ class EvaluationHistoryService:
             logger.exception("查询待补录评标任务失败 project_id=%s", project_id)
             return 0
 
+        if not tasks:
+            return 0
+        existing = db.query(
+            EvaluationHistoryRun.project_id, EvaluationHistoryRun.source_evaluation_task_id,
+            EvaluationHistoryRun.run_instance_id, EvaluationHistoryRun.id,
+        ).filter(EvaluationHistoryRun.project_id.in_({task.project_id for task in tasks})).all()
+        known_runs = {(row.project_id, row.run_instance_id) for row in existing}
+        known_tasks = {row.source_evaluation_task_id for row in existing}
+        before_ids = {row.id for row in existing}
         longtext_ready = self._results_snapshot_column_is_longtext(db)
 
         for task in tasks:
             try:
-                if self._history_already_exists_for_task_execution(db, task):
+                instance = self._load_json(task.context_json, {}).get("run_instance_id")
+                if ((task.project_id, instance) in known_runs if instance else task.id in known_tasks):
                     continue
                 if self._should_skip_backfill_attempt(task, longtext_ready=longtext_ready):
                     continue
-                before_ids = {
-                    row.id
-                    for row in db.query(EvaluationHistoryRun.id)
-                    .filter(EvaluationHistoryRun.source_evaluation_task_id == task.id)
-                    .all()
-                }
                 run = self.create_from_completed_task(db, task)
                 if run and run.id not in before_ids:
                     created += 1
@@ -2260,7 +2274,7 @@ class EvaluationHistoryService:
             scored = []
             max_values = []
             for leaf in leaves:
-                score = (leaf.get("ai_score_result") or {}).get("suggested_score")
+                score = public_result(leaf.get("ai_score_result") or {}).get("suggested_score")
                 if score is not None and score != "":
                     scored.append(float(score))
                 max_score = leaf.get("max_score")

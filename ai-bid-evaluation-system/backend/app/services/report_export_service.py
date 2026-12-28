@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.project import Project
-from app.services.evaluation_report_service import evaluation_report_service
+from app.services.evaluation_report_service import REPORT_SCHEMA_VERSION, evaluation_report_service
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ class ReportExportService:
                 raise ValueError("历史评标记录不存在")
             deterministic = evaluation_report_service.build_deterministic_report(db, run)
             report = {
-                "schema_version": "ai-report-v1",
+                "schema_version": REPORT_SCHEMA_VERSION,
                 "status": payload.get("status") or "pending",
                 "deterministic": deterministic,
                 "narrative": None,
@@ -176,10 +176,13 @@ class ReportExportService:
             ("评标执行编号", meta.get("display_no") or meta.get("history_run_id")),
             ("评标时间", meta.get("evaluation_finished_at") or meta.get("evaluation_started_at") or "-"),
             ("报告状态", report.get("status") or "-"),
-            ("AI总分", summary.get("ai_total")),
+            ("评分完整性", "完整" if (det.get("integrity") or {}).get("is_complete") else "不完整，请核对未评分项"),
+            ("AI得分（已评分项）", summary.get("ai_total") if summary.get("scored_item_count") else None),
             ("满分（已评分项）", summary.get("max_total")),
             ("得分率(%)", summary.get("score_rate")),
             ("已评分项数", summary.get("scored_item_count")),
+            ("评分失败项数", summary.get("failed_item_count")),
+            ("待复核项数", summary.get("pending_item_count")),
             ("失分项数", summary.get("loss_item_count")),
             ("综合结论", narrative.get("overview_summary") or report.get("message") or "-"),
             ("声明", meta.get("disclaimer") or DISCLAIMER_TEXT),
@@ -370,12 +373,17 @@ class ReportExportService:
         document.add_paragraph(meta.get("disclaimer") or DISCLAIMER_TEXT)
 
         document.add_heading("第一章　综合评标结论", level=1)
-        document.add_paragraph(
-            f"AI评标得分：{summary.get('ai_total')} / {summary.get('max_total')}　"
-            f"得分率：{summary.get('score_rate') if summary.get('score_rate') is not None else '-'}%"
-        )
+        if summary.get("scored_item_count"):
+            rate = summary.get("score_rate")
+            rate_text = f"{rate}%" if rate is not None else "—"
+            document.add_paragraph(
+                f"已评分项得分 {summary.get('ai_total')} / {summary.get('max_total')}　得分率 {rate_text}"
+            )
+        else:
+            document.add_paragraph("暂无可计分项，请人工复核。")
         document.add_paragraph(
             f"已评分项：{summary.get('scored_item_count')}　"
+            f"评分失败项：{summary.get('failed_item_count')}　待复核项：{summary.get('pending_item_count')}　"
             f"失分项：{summary.get('loss_item_count')}　"
             f"重点改进项：{summary.get('focus_improvement_count')}"
         )

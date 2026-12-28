@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models.document_chunk import DocumentChunk
+from app.services.chunk_versions import chunk_filter
 from app.models.parsed_document import ParsedDocument
 from app.models.uploaded_file import UploadedFile
 from app.schemas.document_chunk import DocumentChunkOut
@@ -57,6 +58,8 @@ def generate_chunks(file_id: int, db: Session = Depends(get_db)):
             chunks_path,
             selection_hash=None,
         )
+    except ValueError as exc:
+        return error_response(str(exc), code=409, status_code=409)
     except Exception as exc:
         logger.exception("生成切片事务失败：file_id=%s", file_id)
         return error_response(f"生成切片失败：{exc}", code=500, status_code=500)
@@ -74,14 +77,14 @@ def generate_chunks(file_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/file/{file_id}")
-def get_file_chunks(file_id: int, db: Session = Depends(get_db)):
+def get_file_chunks(file_id: int, db: Session = Depends(get_db), selection_hash: str | None = None):
     uploaded_file = db.query(UploadedFile).filter(UploadedFile.id == file_id).first()
     if not uploaded_file:
         return error_response("文件不存在", code=404, status_code=404)
 
     chunks = (
         db.query(DocumentChunk)
-        .filter(DocumentChunk.file_id == file_id)
+        .filter(chunk_filter(db, [file_id], selection_hash))
         .order_by(DocumentChunk.chunk_index.asc())
         .all()
     )

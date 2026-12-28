@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.document_chunk import DocumentChunk
+from app.services.chunk_versions import chunk_filter, index_scope
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.score_item import ScoreItem
 from app.services.embedding_service import embedding_service
@@ -384,14 +385,19 @@ class EvidenceRerankService:
             score_item.project_id,
             query_embedding,
             top_k=top_k,
-            selection_hash=getattr(score_item, "selection_hash", None),
+            selection_hash=index_scope(db, getattr(score_item, "selection_hash", None)),
         )
+        if not matches:
+            return []
+        chunk_ids = {int(match["metadata"].get("chunk_id") or 0) for match in matches}
+        chunks = {chunk.id: chunk for chunk in db.query(DocumentChunk).filter(
+            DocumentChunk.id.in_(chunk_ids),
+            chunk_filter(db, list(bid_file_id_set), getattr(score_item, "selection_hash", None)),
+        )}
         results = []
         for match in matches:
-            metadata = match["metadata"]
-            chunk_id = int(metadata.get("chunk_id") or 0)
-            chunk = db.query(DocumentChunk).filter(DocumentChunk.id == chunk_id).first()
-            if not chunk or chunk.file_id not in bid_file_id_set:
+            chunk = chunks.get(int(match["metadata"].get("chunk_id") or 0))
+            if not chunk:
                 continue
             results.append(
                 {

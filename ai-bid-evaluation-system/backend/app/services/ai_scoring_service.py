@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.services.score_policy import FAILED, PENDING, validate_prediction
 from app.models.ai_score_result import AIScoreResult
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.score_item import ScoreItem
@@ -23,6 +24,7 @@ RAW_RESPONSE_ERROR_SAVE_LEN = 2000
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 
+
 class AIScoringService:
     STATUS_SUCCESS = "success"
     STATUS_SUCCESS_NO_EVIDENCE = "success_no_evidence"
@@ -30,15 +32,8 @@ class AIScoringService:
     STATUS_MODEL_FAILED = "model_failed"
     STATUS_NEED_REVIEW = "need_review"
 
-    SUCCESS_STATUSES = {
-        STATUS_SUCCESS,
-        STATUS_SUCCESS_NO_EVIDENCE,
-        STATUS_NEED_REVIEW,
-    }
-    FAILURE_STATUSES = {
-        STATUS_PARSE_FAILED,
-        STATUS_MODEL_FAILED,
-    }
+    SUCCESS_STATUSES = {STATUS_SUCCESS}
+    FAILURE_STATUSES = FAILED
 
     SYSTEM_PROMPT = (
         "你是招投标评审专家，负责根据招标文件评分标准和投标文件证据生成“AI辅助评分建议”。"
@@ -87,6 +82,7 @@ class AIScoringService:
         total = len(score_items)
         saved_results = []
         failed_items: list[dict] = []
+        pending_count = 0
         completed_ids: set[int] = set()
 
         def _current_model_meta() -> tuple[str | None, str]:
@@ -96,6 +92,7 @@ class AIScoringService:
         current_llm_model_id, current_llm = _current_model_meta()
 
         def _emit(payload: dict[str, Any]) -> None:
+            payload.setdefault("pending_count", pending_count)
             payload.setdefault("current_llm_model_id", current_llm_model_id)
             payload.setdefault("current_llm", current_llm)
             if progress_callback:
@@ -131,7 +128,7 @@ class AIScoringService:
                     "phase": "ai_score",
                     "total": total,
                     "completed": len(completed_ids),
-                    "success_count": len(saved_results) - len(failed_items),
+                    "success_count": len(saved_results) - len(failed_items) - pending_count,
                     "failed_count": len(failed_items),
                     "percent": int(len(completed_ids) / total * 100) if total else 0,
                     "current_index": index,
@@ -156,6 +153,8 @@ class AIScoringService:
             completed_ids.add(score_item.id)
             saved_results.append(result)
             current_llm_model_id, current_llm = _current_model_meta()
+            if result.score_status in PENDING:
+                pending_count += 1
             is_failed = (result.score_status or "") in self.FAILURE_STATUSES
             if is_failed:
                 failed_items.append(
@@ -165,7 +164,7 @@ class AIScoringService:
                         "score_status": result.score_status,
                     }
                 )
-            success_count = len(saved_results) - len(failed_items)
+            success_count = len(saved_results) - len(failed_items) - pending_count
             percent = int(len(completed_ids) / total * 100) if total else 100
             _emit(
                 {
@@ -186,7 +185,7 @@ class AIScoringService:
                 }
             )
 
-        success_count = len(saved_results) - len(failed_items)
+        success_count = len(saved_results) - len(failed_items) - pending_count
         failed_count = len(failed_items)
         partial_failure = failed_count > 0
         # Only report 100% when every leaf task has truly finished (success or failed).
@@ -212,11 +211,13 @@ class AIScoringService:
                 "message": (
                     f"AI评分完成：成功 {success_count} / {total} 条"
                     + (f"；失败 {failed_count} 条" if failed_count else "")
+                    + (f"；待复核 {pending_count} 条" if pending_count else "")
                 ),
             }
         )
         return {
             "items": saved_results,
+            "pending_count": pending_count,
             "failed_items": failed_items,
             "success_count": success_count,
             "failed_count": failed_count,
@@ -339,6 +340,12 @@ class AIScoringService:
             diagnostics["llm_response"] = self._preview_raw_response(raw_response)
 
             parsed, json_parse_error = self._parse_ai_response(raw_response)
+            if parsed is not None:
+                lower, upper = self._resolve_score_bounds(score_item, max_score)
+                try:
+                    suggested_score = validate_prediction(parsed, lower, upper, self._allowed_scores(score_item))
+                except ValueError as error:
+                    parsed, json_parse_error = None, str(error)
             if parsed is None:
                 diagnostics["json_parse_error"] = json_parse_error
                 diagnostics["error"] = json_parse_error or "内网大模型返回非JSON，无法解析AI建议分"
@@ -357,18 +364,7 @@ class AIScoringService:
                     replace_existing=False,
                 )
 
-            min_score, upper = self._resolve_score_bounds(score_item, max_score)
-            raw_score = self._to_decimal(parsed.get("suggested_score"))
-            suggested_score = self._normalize_score(
-                parsed.get("suggested_score"), upper, min_score, self._allowed_scores(score_item)
-            )
             risk_warning = str(parsed.get("risk_warning") or "")
-            outside_range = raw_score < min_score or raw_score > upper
-            if outside_range:
-                risk_warning = (
-                    "模型给出的分值不在最低分和最高分之间，未按最低分或最高分自动采纳为评审结论，请人工确认。"
-                    f" {risk_warning}"
-                ).strip()
             if max_score_issue:
                 risk_warning = f"{max_score_issue} {risk_warning}".strip()
 
@@ -388,7 +384,7 @@ class AIScoringService:
                 raw_ai_response=raw_response,
                 review_status="pending",
                 score_status=self.STATUS_SUCCESS,
-                need_manual_review=bool(parsed.get("need_manual_review")) or outside_range,
+                need_manual_review=bool(parsed.get("need_manual_review")) or bool(max_score_issue),
             )
             db.add(result)
             db.commit()
@@ -571,6 +567,8 @@ class AIScoringService:
         if review_status not in {"pending", "confirmed", "adjusted"}:
             raise ValueError("review_status 只能是 pending / confirmed / adjusted")
 
+        if final_score is None and review_status in {"adjusted", "confirmed"}:
+            raise ValueError("请提供有效的人工确认分")
         if final_score is not None:
             upper = self._to_decimal(result.max_score)
             lower, upper = self._bounds_from_text(result.score_reason, upper)
@@ -804,7 +802,7 @@ class AIScoringService:
         if not allowed:
             lower, upper = self._resolve_score_bounds(score_item, self._to_decimal(score_item.max_score))
             return f"{lower}到{upper}之间"
-        return "、".join(format(item, "f").rstrip("0").rstrip(".") or "0" for item in allowed)
+        return "、".join(format(item.normalize(), "f") for item in allowed)
 
     def _normalize_score(
         self,

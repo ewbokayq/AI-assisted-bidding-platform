@@ -1,10 +1,10 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
-import FilePreview from '../views/FilePreview.vue'
-import FileUpload from '../views/FileUpload.vue'
-import Home from '../views/Home.vue'
-import ProjectDetail from '../views/ProjectDetail.vue'
-import ProjectList from '../views/ProjectList.vue'
+const FilePreview = () => import('../views/FilePreview.vue')
+const FileUpload = () => import('../views/FileUpload.vue')
+const Home = () => import('../views/Home.vue')
+const ProjectDetail = () => import('../views/ProjectDetail.vue')
+const ProjectList = () => import('../views/ProjectList.vue')
 import { normalizeWorkbenchTab } from '../utils/workbenchNavigation'
 
 const routes = [

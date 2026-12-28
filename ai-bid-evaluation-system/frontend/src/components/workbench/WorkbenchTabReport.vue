@@ -60,15 +60,26 @@
       />
 
       <template v-if="deterministic">
+        <el-alert
+          v-if="deterministic.integrity?.is_complete === false"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="report-alert"
+          title="评分尚不完整"
+        >
+          评分失败 {{ summary.failed_item_count || 0 }} 项，待复核 {{ summary.pending_item_count || 0 }} 项。
+          得分和满分仅统计已评分项。
+        </el-alert>
         <section class="report-hero card-block">
           <div class="hero-metrics">
             <div class="metric">
               <div class="metric-label">AI评标得分</div>
-              <div class="metric-value">{{ summary.ai_total ?? '-' }}</div>
+              <div class="metric-value">{{ summary.scored_item_count === 0 ? '待复核' : (summary.ai_total ?? '-') }}</div>
             </div>
             <div class="metric">
               <div class="metric-label">满分</div>
-              <div class="metric-value">{{ summary.max_total ?? '-' }}</div>
+              <div class="metric-value">{{ summary.scored_item_count === 0 ? '-' : (summary.max_total ?? '-') }}</div>
             </div>
             <div class="metric">
               <div class="metric-label">得分率</div>
@@ -201,6 +212,7 @@ const statusBanner = computed(() => {
   if (reportStatus.value === 'failed') return report.value?.message || '报告分析生成失败，可重试。'
   if (reportStatus.value === 'pending') return '评分快照已就绪，报告文字分析尚未生成。'
   if (reportStatus.value === 'missing_scores') return payload.value?.message || '缺少评分快照。'
+  if (deterministic.value?.integrity?.is_complete === false) return ''
   const notes = deterministic.value?.integrity?.notes || []
   return notes[0] || ''
 })

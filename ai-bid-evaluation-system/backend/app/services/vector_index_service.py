@@ -3,6 +3,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from app.models.document_chunk import DocumentChunk
+from app.services.chunk_versions import chunk_filter, index_scope
 from app.models.uploaded_file import UploadedFile
 from app.services.embedding_service import embedding_service
 from app.services.vector_store_service import vector_store_service
@@ -39,7 +40,7 @@ class VectorIndexService:
 
         chunks = (
             db.query(DocumentChunk)
-            .filter(DocumentChunk.project_id == project_id, DocumentChunk.file_id.in_(bid_file_ids))
+            .filter(DocumentChunk.project_id == project_id, chunk_filter(db, bid_file_ids, selection_hash))
             .order_by(DocumentChunk.file_id.asc(), DocumentChunk.chunk_index.asc())
             .all()
         )
@@ -67,7 +68,7 @@ class VectorIndexService:
                 for index in range(len(chunks))
             ]
             indexed_count = vector_store_service.upsert_chunks(
-                project_id, records, selection_hash=selection_hash
+                project_id, records, selection_hash=index_scope(db, selection_hash)
             )
         except Exception as exc:
             self._mark_embedding_status(db, chunk_ids, status="failed", error=str(exc))
