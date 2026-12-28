@@ -6,7 +6,6 @@ from app.core.config import settings
 
 engine = create_engine(
     settings.database_url,
-    connect_args={"unix_socket": settings.DB_UNIX_SOCKET} if settings.DB_UNIX_SOCKET else {},
     pool_pre_ping=True,
     pool_recycle=3600,
 )

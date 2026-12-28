@@ -11,6 +11,7 @@ from app.models.document_chunk import DocumentChunk
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.score_item import ScoreItem
 from app.models.uploaded_file import UploadedFile
+from app.services.chunk_versions import VERSION_FIELD, version_expression
 from app.services.vector_store_service import vector_store_service
 from app.utils.json_utils import json_dumps_safe
 from app.utils.content_blocks import (
@@ -1251,11 +1252,15 @@ class ChunkService:
 
     def persist_file_chunks(self, db: Session, uploaded_file: UploadedFile, chunks: list[dict], *, version_key=None) -> int:
         for chunk in chunks:
+            metadata = dict(chunk.get("metadata") or {})
+            if version_key:
+                metadata[VERSION_FIELD] = version_key
+            else:
+                metadata.pop(VERSION_FIELD, None)
             db.add(
                 DocumentChunk(
                     project_id=uploaded_file.project_id,
                     file_id=uploaded_file.id,
-                    version_key=version_key,
                     chunk_index=chunk["chunk_index"],
                     title=chunk["title"],
                     title_path=chunk["title_path"],
@@ -1270,7 +1275,7 @@ class ChunkService:
                     chunk_part_index=int(chunk.get("chunk_part_index") or 1),
                     chunk_part_total=int(chunk.get("chunk_part_total") or 1),
                     chunk_level_rule=chunk.get("chunk_level_rule"),
-                    metadata_json=json_dumps_safe(chunk.get("metadata") or {}),
+                    metadata_json=json_dumps_safe(metadata),
                 )
             )
         return len(chunks)
@@ -1286,7 +1291,7 @@ class ChunkService:
     ) -> dict:
         try:
             if db.query(DocumentChunk.id).filter(
-                DocumentChunk.file_id == uploaded_file.id, DocumentChunk.version_key.isnot(None),
+                DocumentChunk.file_id == uploaded_file.id, version_expression().isnot(None),
             ).first():
                 raise ValueError("已有评标引用版本化切片，请在评标工作台重新选择切片策略")
             cleanup = self.clear_file_chunks_and_downstream(

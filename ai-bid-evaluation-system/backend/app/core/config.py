@@ -2,7 +2,7 @@ import os
 import ipaddress
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -188,9 +188,12 @@ class Settings(BaseSettings):
 
     @property
     def database_url(self) -> str:
+        options = {"charset": "utf8mb4"}
+        if self.DB_UNIX_SOCKET:
+            options["unix_socket"] = self.DB_UNIX_SOCKET
         return (
             f"mysql+pymysql://{self.DB_USER}:{self.DB_PASSWORD}"
-            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
+            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?{urlencode(options)}"
         )
 
     @property

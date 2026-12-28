@@ -2,7 +2,7 @@
 import logging
 from pathlib import Path
 
-from app.services.chunk_versions import chunk_filter, index_scope
+from app.services.chunk_versions import chunk_filter, index_scope, read_version
 from app.services.vector_store_service import vector_store_service
 
 logger = logging.getLogger(__name__)
@@ -131,7 +131,7 @@ def freeze_step_artifacts(db, task, step_key, *, context, steps, selected_ids, c
                             "page_start": chunk.page_start,
                             "page_end": chunk.page_end,
                             "chunk_mode": chunk_mode(task, chunk.file_id),
-                            "version_key": chunk.version_key,
+                            "version_key": read_version(chunk.metadata_json),
                         }
                     )
             evaluation_artifact_store.write_jsonl(

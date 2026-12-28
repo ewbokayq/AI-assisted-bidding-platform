@@ -10,7 +10,6 @@ class DocumentChunk(Base):
     id = Column(Integer, primary_key=True, index=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
     file_id = Column(Integer, ForeignKey("uploaded_files.id"), nullable=False, index=True)
-    version_key = Column(String(64), nullable=True, index=True)
     chunk_index = Column(Integer, nullable=False, index=True)
     title = Column(String(500), nullable=False)
     title_path = Column(String(1000), nullable=False)

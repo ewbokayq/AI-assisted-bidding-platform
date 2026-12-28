@@ -1,13 +1,14 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, computed_field
+
+from app.services.chunk_versions import read_version
 
 
 class DocumentChunkOut(BaseModel):
     id: int
     project_id: int
     file_id: int
-    version_key: str | None = None
     chunk_index: int
     title: str
     title_path: str
@@ -27,3 +28,8 @@ class DocumentChunkOut(BaseModel):
     update_time: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @computed_field
+    @property
+    def version_key(self) -> str | None:
+        return read_version(self.metadata_json)

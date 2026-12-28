@@ -3,9 +3,29 @@ import hashlib
 import json
 from pathlib import Path
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import JSON, and_, case, func, or_, type_coerce
+
 from app.models import DocumentChunk as Chunk, EvaluationTask, UploadedFile
 from app.core.config import settings
+
+
+# Stored alongside the existing page/block metadata. Legacy rows have no marker.
+VERSION_FIELD = "_ai_bid_chunk_version"
+
+
+def read_version(raw):
+    try:
+        metadata = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return None
+    value = metadata.get(VERSION_FIELD) if isinstance(metadata, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def version_expression():
+    """JSON extraction must also tolerate legacy NULL, empty and malformed LONGTEXT."""
+    valid = case((func.json_valid(Chunk.metadata_json) == 1, Chunk.metadata_json), else_="{}")
+    return type_coerce(valid, JSON)[VERSION_FIELD].as_string()
 
 
 def fingerprint(path, strategy, mode):
@@ -40,9 +60,9 @@ def chunk_filter(db, file_ids, selection_hash=None):
         file_ids = [fid for fid in file_ids if str(fid) in versions]
     if not selection_hash:
         latest = db.query(func.max(Chunk.id)).filter(Chunk.file_id.in_(file_ids)).group_by(Chunk.file_id)
-        versions = {str(fid): key for fid, key in db.query(Chunk.file_id, Chunk.version_key)
+        versions = {str(fid): key for fid, key in db.query(Chunk.file_id, version_expression())
                     .filter(Chunk.id.in_(latest)).all()}
-    return or_(*(and_(Chunk.file_id == fid, Chunk.version_key == versions.get(str(fid)))
+    return or_(*(and_(Chunk.file_id == fid, version_expression() == versions.get(str(fid)))
                  for fid in file_ids)) if file_ids else False
 
 
@@ -52,7 +72,7 @@ def pin_chunks(db, task, uploaded_file, key, generate):
     fid = uploaded_file.id
     # Serialize publication per file. Locking read sees concurrent commits under MySQL REPEATABLE READ.
     db.query(UploadedFile.id).filter(UploadedFile.id == fid).with_for_update().one()
-    rows = db.query(Chunk.id).filter(Chunk.file_id == fid, Chunk.version_key == key).with_for_update().all()
+    rows = db.query(Chunk.id).filter(Chunk.file_id == fid, version_expression() == key).with_for_update().all()
     count = len(rows)
     if not count:
         chunks = generate()
