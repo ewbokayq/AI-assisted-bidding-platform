@@ -12,6 +12,7 @@
           >
             {{ (wb.activeRunningRunIds || []).length }} 个后台执行中
           </el-tag>
+          <el-checkbox v-model="wb.showAllHistory" @change="refresh">显示全部执行</el-checkbox>
           <el-button link type="primary" :loading="!!wb?.evaluationHistoryLoading" @click="refresh">
             刷新
           </el-button>
@@ -156,7 +157,7 @@
                 <div class="card-meta">
                   执行编号：{{ run.execution_title || `执行#${String(run.display_no).padStart(3, '0')}` }}
                   <template v-if="run.same_config_execution_count > 1">
-                    · 已重新评标（仅保留最新一次）
+                    · 同一模型配置已执行 {{ run.same_config_execution_count }} 次
                   </template>
                 </div>
                 <div class="card-meta">

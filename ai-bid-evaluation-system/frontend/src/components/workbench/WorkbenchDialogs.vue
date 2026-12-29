@@ -573,7 +573,7 @@
         <div class="evidence-combo-line">投标：{{ wb.selectedBidFileText }}</div>
       </div>
       <div v-if="wb.scoreRuleAspectSummary.length" class="evidence-combo-line">
-        识别到 {{ wb.scoreRuleAspectSummary.length }} 个评分方面（按招标 Excel 文件分区）：
+        识别到 {{ wb.scoreRuleAspectSummary.length }} 个评分方面（按招标文件分组）：
         <span v-for="aspect in wb.scoreRuleAspectSummary" :key="aspect.id">
           {{ aspect.name }}（{{ aspect.count }} 条，最高 {{ aspect.max_score }}）　
         </span>
@@ -602,7 +602,7 @@
             row-key="id"
             default-expand-all
             :tree-props="{ children: 'children' }"
-            empty-text="该招标 Excel 暂无评分规则"
+            empty-text="该招标文件暂无评分规则"
           >
             <el-table-column prop="label" label="评分规则结构" min-width="240" show-overflow-tooltip />
             <el-table-column prop="node_type" label="节点类型" width="100">
@@ -1056,7 +1056,7 @@
           empty-text="无"
         >
           <el-table-column type="index" label="序号" width="64" />
-          <el-table-column prop="tender_filename" label="所属评分Excel" min-width="150" show-overflow-tooltip>
+          <el-table-column prop="tender_filename" label="所属招标文件" min-width="150" show-overflow-tooltip>
             <template #default="{ row }">
               {{ row.tender_filename || (row.tender_file_id != null ? `文件#${row.tender_file_id}` : '—') }}
             </template>

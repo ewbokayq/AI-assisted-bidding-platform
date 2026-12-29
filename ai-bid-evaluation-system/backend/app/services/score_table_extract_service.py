@@ -1,4 +1,4 @@
-"""Advisory, source-linked extraction of score rules from parsed DOCX tables."""
+"""Extract source-linked score rules from Word/PDF tables and verify model fallback."""
 
 import json
 import logging
@@ -7,11 +7,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from app.services.llm_client import llm_client
+from app.services.score_table_layout import direct_rule, normalize_score_tables, prepare_rows
 
 logger = logging.getLogger(__name__)
-
-HIERARCHY_WORDS = ("项目", "分类", "类别", "因素", "维度", "指标", "一级", "二级", "三级")
-NON_HIERARCHY_WORDS = ("分值", "满分", "得分", "评分标准", "评分细则", "备注", "说明")
 
 
 def _parse_model_rules(raw: str) -> tuple[list, list]:
@@ -30,53 +28,27 @@ def _parse_model_rules(raw: str) -> tuple[list, list]:
     return rules, ignored
 
 
-def load_score_tables(json_path: str) -> list[dict]:
+def load_score_tables(json_path: str, *, source_path: str | None = None) -> list[dict]:
     payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
-    if payload.get("parser") != "python-docx":
+    if source_path and Path(source_path).suffix.lower() == ".pdf" and not payload.get("table_geometry"):
+        # Older caches and external parser markdown lack the original cell geometry.
+        from app.utils.pdf_text_parser import parse_pdf_text_and_tables
+        try:
+            payload = parse_pdf_text_and_tables(Path(source_path))
+        except Exception as exc:
+            logger.warning("未能读取 PDF 原生表格，使用已解析正文：%s", type(exc).__name__)
+    if payload.get("parser") not in {"python-docx", "pymupdf_pdfplumber"}:
         return []
-    tables = []
-    for table in payload.get("tables") or []:
-        text = json.dumps(table.get("raw_rows") or [], ensure_ascii=False)
-        heading = str(table.get("title") or "") + " ".join(
-            str(part.get("text") or "") for part in table.get("context_before") or []
-        )
-        if len(table.get("raw_rows") or []) > 1 and (
-            re.search(r"\d+(?:\.\d+)?\s*分", text)
-            or any(word in text + heading for word in ("评分", "评审", "满分", "分值", "分数", "得分"))
-        ):
-            tables.append(table)
-    return tables
+    return normalize_score_tables(payload.get("tables") or [])
 
 
-def prepare_rows(table: dict) -> list[dict]:
-    raw_rows = table.get("raw_rows") or []
-    if not raw_rows:
-        return []
-    headers = [str(cell.get("value") or "") for cell in raw_rows[0].get("cells") or []]
-    hierarchy_columns = {index for index, header in enumerate(headers) if
-                         any(word in header for word in HIERARCHY_WORDS) and
-                         not any(word in header for word in NON_HIERARCHY_WORDS)}
-    inherited: dict[int, str] = {}
-    rows = []
-    for row in raw_rows[1:]:
-        cells = row.get("cells") or []
-        values = [str(cell.get("value") or "").strip() for cell in cells]
-        if values == headers or not any(values):
-            continue
-        inferred = {}
-        for index in hierarchy_columns:
-            if index >= len(values):
-                continue
-            if values[index]:
-                inherited[index] = values[index]
-                for lower in hierarchy_columns:
-                    if lower > index:
-                        inherited.pop(lower, None)
-            elif inherited.get(index):
-                inferred[str(index + 1)] = inherited[index]
-        rows.append({"source_row": row.get("row_index"), "cells": cells,
-                     "inferred_parent_columns": inferred})
-    return rows
+def _add_source(rule: dict, table: dict, table_id: str, row: dict):
+    text = "；".join(str(cell["value"]).strip() for cell in row["cells"] if cell.get("value"))
+    anchor = f"[{table_id} 第{row['source_row']}行]"
+    if row.get("end"):
+        anchor += "至" + row["end"]
+    rule.update(score_rule=text, source_text=f"{anchor} {text}", source_table_id=table_id,
+                source_page_start=table.get("page_no"), source_page_end=row.get("end_page") or table.get("page_no"))
 
 
 def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
@@ -87,21 +59,30 @@ def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
     previous_tail: list[dict] = []
     for table_index, table in enumerate(tables, start=1):
         table_id = str(table.get("table_id") or f"docx-table-{table_index:03d}")
-        rows = prepare_rows(table)
+        rows = table.get("prepared") or prepare_rows(table)
         if not rows:
             warnings.append(f"{table_id}：没有可提取的数据行")
             continue
         context = table.get("context_before") or []
         table_items: list[dict] = []
+        pending = []
+        for row in rows:
+            rule = direct_rule(table, row)
+            if rule is None:
+                pending.append(row)
+                continue
+            rule["category"] = rule["aspect_name"][:65]
+            _add_source(rule, table, table_id, row)
+            table_items.append(rule)
         accounted: set[int] = set()
         seen_items: set[tuple[int, str, Decimal]] = set()
-        for offset in range(0, len(rows), 12):
-            batch = rows[offset:offset + 12]
+        for offset in range(0, len(pending), 12):
+            batch = pending[offset:offset + 12]
             source = {int(row["source_row"]): row for row in batch if isinstance(row.get("source_row"), int)}
             prompt_data = {"table_id": table_id, "table_title": table.get("title"),
                            "preceding_paragraphs": context, "header": (table.get("raw_rows") or [None])[0],
-                           "merged_cells": table.get("merged_cells") or [],
-                           "previous_table_tail": previous_tail if offset == 0 else rows[max(0, offset - 2):offset],
+                           "merged_cells": (table.get("merged_cells") or [])[:40],
+                           "previous_table_tail": previous_tail if offset == 0 else pending[max(0, offset - 2):offset],
                            "rows": batch}
             prompt = (
                 "识别招标评分表中的评分方面、上级项目路径与可独立计分的最细条目。"
@@ -159,7 +140,7 @@ def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
                                      for cell in row["cells"] if str(cell.get("value") or "").strip())
                 try:
                     score = Decimal(str(rule.get("max_score")))
-                    if score <= 0:
+                    if not score.is_finite() or score <= 0:
                         raise ValueError()
                 except (InvalidOperation, ValueError, TypeError):
                     warnings.append(f"{table_id} 第{rule['source_row']}行分值不明确")
@@ -168,10 +149,14 @@ def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
                 score_columns = {index for index, cell in enumerate(header_cells)
                                  if any(word in str(cell.get("value") or "")
                                         for word in ("分值", "满分", "最高分", "分数"))}
+                if "score" in (table.get("roles") or []):
+                    score_columns = {i for i, role in enumerate(table["roles"]) if role == "score"}
                 score_text = " ".join(str(cell.get("value") or "") for index, cell in enumerate(row["cells"])
                                       if index in score_columns) if score_columns else row_text
                 numeric_tokens = {Decimal(value) for value in re.findall(r"(?<!\d)\d+(?:\.\d+)?(?!\d)", score_text)}
-                if numeric_tokens and score not in numeric_tokens:
+                if not score_columns or not score_text.strip():
+                    numeric_tokens = {Decimal(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*分", row_text)}
+                if score not in numeric_tokens:
                     warnings.append(f"{table_id} 第{rule['source_row']}行返回分值与原文数字不一致，需人工核对")
                     continue
                 item_name = str(rule.get("item_name") or "").strip()
@@ -194,9 +179,8 @@ def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
                     warnings.append(f"{table_id} 第{rule['source_row']}行上级路径不是数组，需核对层级")
                     raw_path = []
                 path = [str(part).strip() for part in raw_path if isinstance(part, str) and part.strip()]
-                rule.update(category=category, parent_path=path, score_rule=row_text,
-                            source_text=f"[{table_id} 第{rule['source_row']}行] {row_text}",
-                            source_table_id=table_id)
+                rule.update(category=category, parent_path=path, ai_reason=f"score_min=0;score_max={score}")
+                _add_source(rule, table, table_id, row)
                 table_items.append(rule)
                 accounted.add(rule["source_row"])
             ignored = {value for value in ignored_rows if type(value) is int and value in source}
@@ -208,13 +192,13 @@ def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
         parent_titles = {part for item in table_items for part in item.get("parent_path") or []}
         kept_items = []
         for item in table_items:
-            if item.get("item_name") in parent_titles and not item.get("independent_parent_score"):
+            if item["source_row"] in accounted and item.get("item_name") in parent_titles and not item.get("independent_parent_score"):
                 warnings.append(f"{table_id} 第{item['source_row']}行疑似父级汇总分，未重复计入")
                 continue
             kept_items.append(item)
         table_items = kept_items
         if not table_items:
             warnings.append(f"{table_id} 未提取到有效计分规则")
-        items.extend(table_items)
+        items.extend(sorted(table_items, key=lambda rule: rule["source_row"]))
         previous_tail = rows[-2:]
     return items, warnings

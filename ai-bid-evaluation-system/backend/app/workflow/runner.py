@@ -15,7 +15,7 @@ from app.workflow.lifecycle import check_owner, LeaseLost
 
 RESOURCES = {
     "parse_files": "parse", "vector_index": "embedding", "reranker_search": "reranker",
-    "ai_score": "llm", "extract_score_rules": "llm", "generate_report": "llm",
+    "compare": "llm", "ai_score": "llm", "extract_score_rules": "llm", "generate_report": "llm",
     "improvement_suggestions": "llm", "recognize_outline": "llm",
 }
 

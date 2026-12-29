@@ -1,4 +1,5 @@
 import logging
+from tempfile import NamedTemporaryFile
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,7 @@ class EvaluationPreflightService:
         project_id: int,
         tender_file_ids: list[int],
         bid_file_ids: list[int],
+        llm_model_id: str | None = None,
     ) -> dict:
         checks: list[dict] = []
 
@@ -37,7 +39,7 @@ class EvaluationPreflightService:
         if tender_file_ids and bid_file_ids:
             checks.extend(self._check_selected_files(db, project_id, tender_file_ids, bid_file_ids))
 
-        checks.append(self._check_intranet_llm())
+        checks.append(self._check_intranet_llm(llm_model_id))
         checks.append(self._check_embedding())
         checks.append(self._check_chroma_writable())
 
@@ -85,14 +87,13 @@ class EvaluationPreflightService:
                 results.append(self._check(False, "files_exist", message))
         return results
 
-    def _check_intranet_llm(self) -> dict:
+    def _check_intranet_llm(self, model_id: str | None = None) -> dict:
         try:
-            llm_client._validate_config()
-            summary = settings.llm_runtime_summary()
+            llm_client._validate_config(model_id)
             return self._check(
                 True,
                 "intranet_llm",
-                f"内网大模型配置正常（provider={summary['provider']}，model={summary['model']}）",
+                f"内网大模型配置正常（{llm_client.get_display_name(model_id)}）",
             )
         except ValueError as exc:
             return self._check(False, "intranet_llm", str(exc))
@@ -119,9 +120,8 @@ class EvaluationPreflightService:
         try:
             persist_dir = vector_store_service.persist_dir
             persist_dir.mkdir(parents=True, exist_ok=True)
-            probe = persist_dir / ".preflight_write_probe"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink(missing_ok=True)
+            with NamedTemporaryFile(dir=persist_dir, prefix=".preflight-") as probe:
+                probe.write(b"ok")
             return self._check(True, "vector_store", "向量库目录可写")
         except Exception as exc:
             return self._check(False, "vector_store", f"向量库目录不可写：{type(exc).__name__}")

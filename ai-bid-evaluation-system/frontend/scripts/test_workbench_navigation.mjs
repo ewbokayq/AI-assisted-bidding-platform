@@ -21,6 +21,7 @@ function testNormalizeTab() {
   assert.equal(normalizeWorkbenchTab('info'), 'info')
   assert.equal(normalizeWorkbenchTab('evaluation'), 'evaluation')
   assert.equal(normalizeWorkbenchTab('results'), 'results')
+  assert.equal(normalizeWorkbenchTab('compare'), 'compare')
   assert.equal(normalizeWorkbenchTab('report'), 'report')
   assert.equal(normalizeWorkbenchTab('tools'), DEFAULT_WORKBENCH_TAB)
   assert.equal(normalizeWorkbenchTab('nope'), DEFAULT_WORKBENCH_TAB)

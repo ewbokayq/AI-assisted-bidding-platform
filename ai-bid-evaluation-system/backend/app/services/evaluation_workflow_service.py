@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.workflow.lifecycle import ACTIVE, TERMINAL, LeaseLost, cancel_active, next_attempt
+from app.workflow.lifecycle import ACTIVE, TERMINAL, LeaseLost, cancel_active, evaluation_only, next_attempt
 from app.core.database import SessionLocal
 from app.models.ai_score_result import AIScoreResult
 from app.models.chunk_strategy_confirmation import ChunkStrategyConfirmation
@@ -104,8 +104,7 @@ STALE_TASK_MESSAGE = "任务长时间无进度，已自动标记失败，请重�
 HEARTBEAT_TASK_MESSAGE = "任务长时间无心跳，已自动标记失败，请重新执行。"
 RESTART_INTERRUPTED_MESSAGE = "服务重启导致任务中断，需要重新执行。"
 NOT_STARTED_MESSAGE = "当前文件组合尚未执行AI评标"
-COMPLETED_RERUN_HINT = "当前文件组合已完成AI评标。如需重跑，请点击重新全部执行。"
-COMPLETED_ALREADY_MESSAGE = "当前文件组合已完成评标，如需重新执行请点击重新全部执行。"
+COMPLETED_RERUN_HINT = "当前文件组合已完成评标。再次启动将生成独立的评标记录。"
 RUNNING_MESSAGE = "当前文件组合正在执行AI评标"
 DUPLICATE_TASK_MESSAGE = "当前文件组合任务已存在，请勿重复提交，可刷新页面查看进度"
 
@@ -126,7 +125,7 @@ class EvaluationWorkflowService:
     def get_task(self, db: Session, project_id: int) -> EvaluationTask | None:
         return (
             db.query(EvaluationTask)
-            .filter(EvaluationTask.project_id == project_id)
+            .filter(EvaluationTask.project_id == project_id, evaluation_only(EvaluationTask.selection_hash))
             .order_by(EvaluationTask.update_time.desc())
             .first()
         )
@@ -136,15 +135,14 @@ class EvaluationWorkflowService:
         db: Session,
         project_id: int,
         selection_hash: str,
+        *,
+        lock: bool = False,
     ) -> EvaluationTask | None:
-        return (
-            db.query(EvaluationTask)
-            .filter(
-                EvaluationTask.project_id == project_id,
-                EvaluationTask.selection_hash == selection_hash,
-            )
-            .first()
+        query = db.query(EvaluationTask).filter(
+            EvaluationTask.project_id == project_id,
+            EvaluationTask.selection_hash == selection_hash,
         )
+        return (query.with_for_update() if lock else query).first()
 
     def get_latest_task_for_selection_hash(
         self,
@@ -634,7 +632,7 @@ class EvaluationWorkflowService:
         )
 
         # Running executions keep their bound snapshot visible even if the page draft changed.
-        if task.status == "running":
+        if task.status in {"running", "awaiting_confirmation"}:
             task_payload["draft_config_matches"] = matches
             task_payload["config_mismatch"] = not matches
             task_payload["is_draft_pending"] = False
@@ -1228,12 +1226,6 @@ class EvaluationWorkflowService:
         resume: bool = False,
     ) -> EvaluationTask:
         db = SessionLocal()
-        run_key: str | None = None
-        reserved_run_key = False
-        context: WorkflowContext | None = None
-        effective_from_step: str | None = None
-        selection_hash = ""
-        task: EvaluationTask | None = None
         # Resume = continue an existing run (chunk-mode confirm / outline confirm / step retry).
         # Never treat resume as a brand-new forced re-init.
         is_resume = bool(resume or from_step_key) and not force
@@ -1262,173 +1254,39 @@ class EvaluationWorkflowService:
                 context.tender_file_ids,
                 context.bid_file_ids,
             )
-            selection_key = self.compute_selection_key(
-                project_id,
-                context.tender_file_ids,
-                context.bid_file_ids,
-            )
-            run_key = self._running_key(project_id, selection_hash)
-
+            # Only the worker reserves the in-process execution key. Reserving it
+            # here until *after* commit races workers that can already see the queue.
             with _running_lock:
-                if run_key in _running_projects:
+                if self._running_key(project_id, selection_hash) in _running_projects:
                     raise ValueError(RUNNING_MESSAGE)
-                _running_projects.add(run_key)
-                reserved_run_key = True
-
-            task = self.get_task_by_selection_hash(db, project_id, selection_hash)
-            if task and task.status == "running":
-                raise ValueError(RUNNING_MESSAGE)
-            if task and task.status == "awaiting_confirmation" and not is_resume:
-                if not force:
-                    raise ValueError("请先完成当前确认，或选择重新全部执行")
-                cancel_active(db, task)
-
-            bound_fp = ""
-            if task:
-                bound_fp = model_selection_service.model_config_fingerprint(
-                    self._load_task_context(task).get("model_selection")
-                )
-            requested_fp = ""
-            config_changed = False
-            # Only compare model fingerprints for true new runs.
-            # Resume/chunk-confirm often omit model_selection; resolve_for_run(None) would
-            # fall back to defaults (e.g. GLM) and falsely trigger force re-init.
-            if not is_resume and model_selection is not None:
-                resolved_preview = model_selection_service.resolve_for_run(
-                    model_selection,
-                    model_health_service.get_all(),
-                )
-                requested_fp = model_selection_service.model_config_fingerprint(resolved_preview)
-                config_changed = bool(
-                    task
-                    and bound_fp
-                    and requested_fp
-                    and bound_fp != requested_fp
-                )
-            # Same files + different model config is a new execution only for new_run.
-            effective_force = bool(force or (config_changed and not is_resume))
-
-            if (
-                task
-                and task.status == "completed"
-                and not effective_force
-                and not from_step_key
-            ):
-                raise ValueError(COMPLETED_ALREADY_MESSAGE)
-
-            existing_run_instance_id = None
-            if task:
-                existing_run_instance_id = self._load_task_context(task).get("run_instance_id")
-
-            logger.info(
-                "一键评标启动：operation=%s project_id=%s task_id=%s run_instance_id=%s "
-                "selection_key=%s selection_hash=%s force=%s effective_force=%s config_changed=%s "
-                "is_resume=%s from_step=%s existing_status=%s requested_fp=%s bound_fp=%s "
-                "tender_file_ids=%s bid_file_ids=%s",
-                operation,
-                project_id,
-                task.id if task else None,
-                existing_run_instance_id,
-                selection_key,
-                selection_hash,
-                force,
-                effective_force,
-                config_changed,
-                is_resume,
-                from_step_key,
-                task.status if task else "not_started",
-                requested_fp,
-                bound_fp,
-                context.tender_file_ids,
-                context.bid_file_ids,
-            )
-
+            task = self.get_task_by_selection_hash(db, project_id, selection_hash, lock=True)
             if not task:
                 task = EvaluationTask(
-                    project_id=project_id,
-                    status="pending",
-                    current_step=None,
-                    steps_json=json.dumps(self._default_steps(), ensure_ascii=False),
-                    error_message=None,
-                    selection_hash=selection_hash,
+                    project_id=project_id, status="pending", selection_hash=selection_hash,
+                    steps_json="[]",
                 )
-                self._persist_selected_file_ids(task, context.tender_file_ids, context.bid_file_ids)
                 db.add(task)
-                try:
-                    db.flush()
-                except IntegrityError:
-                    db.rollback()
-                    task = self.get_task_by_selection_hash(db, project_id, selection_hash)
-                    if not task:
-                        raise ValueError(DUPLICATE_TASK_MESSAGE) from None
-                    if task.status == "running":
-                        raise ValueError(RUNNING_MESSAGE)
-                    bound_fp = model_selection_service.model_config_fingerprint(
-                        self._load_task_context(task).get("model_selection")
-                    )
-                    if not is_resume and model_selection is not None:
-                        resolved_preview = model_selection_service.resolve_for_run(
-                            model_selection,
-                            model_health_service.get_all(),
-                        )
-                        requested_fp = model_selection_service.model_config_fingerprint(
-                            resolved_preview
-                        )
-                        config_changed = bool(
-                            bound_fp and requested_fp and bound_fp != requested_fp
-                        )
-                    else:
-                        config_changed = False
-                    effective_force = bool(force or (config_changed and not is_resume))
-                    if task.status == "completed" and not effective_force and not from_step_key:
-                        raise ValueError(COMPLETED_ALREADY_MESSAGE)
+            elif task.status == "running":
+                raise ValueError(RUNNING_MESSAGE)
+            elif task.status == "awaiting_confirmation" and not (is_resume or force):
+                raise ValueError("请先完成当前确认，或选择重新全部执行")
 
-            effective_from_step = from_step_key
-            # Full re-init only for explicit force / new-run model switch.
-            # Resume must keep progress, chunk_modes, run_instance_id and bound models.
-            new_attempt = task.status in TERMINAL
-            if new_attempt:
-                payload = next_attempt(self._load_task_context(task), keep_upstream=is_resume)
+            previous = self._load_task_context(task)
+            existing_run_instance_id = previous.get("run_instance_id")
+            logger.info("一键评标启动 operation=%s project_id=%s task_id=%s previous_run=%s status=%s from_step=%s",
+                        operation, project_id, task.id, existing_run_instance_id, task.status, from_step_key)
+            # A new click always gets its own execution. Only a confirmation or
+            # explicit step retry can continue work from an earlier execution.
+            if not is_resume or task.status in TERMINAL:
+                if task.id:
+                    cancel_active(db, task, replacing=True)
+                payload = next_attempt(previous, keep_upstream=is_resume)
                 task.context_json = json.dumps(payload, ensure_ascii=False)
-            if effective_force or (new_attempt and not is_resume):
-                steps = self._default_steps()
-                effective_from_step = None
-                if not new_attempt:
-                    payload = next_attempt(self._load_task_context(task), keep_upstream=False)
-                    task.context_json = json.dumps(payload, ensure_ascii=False)
-            elif effective_from_step:
-                steps = self._load_steps(task)
-                start_index = self._step_index(effective_from_step)
-                for index, step in enumerate(steps):
-                    if index >= start_index:
-                        step["status"] = "pending"
-                        step["message"] = ""
-                        step["result"] = {}
-                        step["started_at"] = None
-                        step["finished_at"] = None
-                payload = self._load_task_context(task)
-                # Keep the same execution identity across chunk/outline confirmation.
-                if not payload.get("run_instance_id"):
-                    payload["run_instance_id"] = str(uuid.uuid4())
-                    payload["run_started_at"] = datetime.now().isoformat()
-                    task.context_json = json.dumps(payload, ensure_ascii=False)
-                logger.info(
-                    "评标任务恢复执行：operation=%s task_id=%s run_instance_id=%s from_step=%s "
-                    "chunk_modes=%s llm=%s",
-                    operation,
-                    task.id,
-                    payload.get("run_instance_id"),
-                    effective_from_step,
-                    bool(payload.get("chunk_modes")),
-                    resolve_llm_model_id_from_selection(payload.get("model_selection")),
-                )
-            else:
-                steps = self._load_steps(task)
-                payload = self._load_task_context(task)
-                if not payload.get("run_instance_id"):
-                    payload["run_instance_id"] = str(uuid.uuid4())
-                    payload["run_started_at"] = datetime.now().isoformat()
-                    task.context_json = json.dumps(payload, ensure_ascii=False)
+
+            steps = self._load_steps(task) if is_resume else self._default_steps()
+            if is_resume and from_step_key:
+                start = self._step_index(from_step_key)
+                steps[start:] = self._default_steps()[start:]
 
             task.steps_json = json.dumps(steps, ensure_ascii=False)
             task.status = "running"
@@ -1478,11 +1336,6 @@ class EvaluationWorkflowService:
             db.rollback()
             raise
         finally:
-            # WorkerPool owns execution; release the accept-time reservation so
-            # a different selection_hash can start, and this hash can be claimed.
-            if reserved_run_key and run_key:
-                with _running_lock:
-                    _running_projects.discard(run_key)
             db.close()
 
         # Polling is managed by application lifespan or the standalone worker.
@@ -1737,6 +1590,9 @@ class EvaluationWorkflowService:
             "generate_report": self._step_generate_report,
             "improvement_suggestions": self._step_improvement_suggestions,
         }
+        if step_key == "compare":
+            from app.services.comparison_service import compare_rules
+            handlers[step_key] = compare_rules
         with use_workflow_runtime(
             selection=context.model_selection,
             step_key=step_key,

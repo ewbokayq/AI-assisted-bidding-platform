@@ -30,10 +30,12 @@ export function getEvaluationTask(
 
 export function getEvaluationPreflight(
   projectId,
-  { tenderFileIds = [], bidFileIds = [] } = {},
+  { tenderFileIds = [], bidFileIds = [], modelSelection = null } = {},
   options = {}
 ) {
   const params = {}
+  const llm = modelSelection?.effective?.llm || modelSelection?.selected?.llm
+  if (llm) params.llm_model_id = llm
   if (tenderFileIds?.length) {
     params.tender_file_ids = tenderFileIds.join(',')
   }

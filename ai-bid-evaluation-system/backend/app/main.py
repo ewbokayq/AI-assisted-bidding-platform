@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import app.models  # noqa: F401
 from app.api import chunks, evaluation, evidence, files, llm, outline, parse, projects, reports, score_items, structured_score_rules, tables, vector
+from app.api import comparisons
 from app.api.ai_scoring import router as ai_scoring_router
 from app.api.evaluation_history import router as evaluation_history_router
 from app.api.models import router as models_router
@@ -113,6 +114,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 app.include_router(projects.router)
+app.include_router(comparisons.router)
 app.include_router(files.router)
 app.include_router(llm.router)
 app.include_router(parse.router)

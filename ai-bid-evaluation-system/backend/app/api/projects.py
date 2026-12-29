@@ -30,6 +30,7 @@ def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
 def list_projects(
     keyword: str | None = Query(None, description="按项目名称、招标单位或备注模糊搜索"),
     db: Session = Depends(get_db),
+    limit: int | None = Query(None, ge=1, le=100),
 ):
     query = db.query(Project)
     if keyword and keyword.strip():
@@ -41,7 +42,10 @@ def list_projects(
                 Project.remark.like(pattern),
             )
         )
-    projects = query.order_by(Project.create_time.desc()).all()
+    query = query.order_by(Project.create_time.desc(), Project.id.desc())
+    if limit is not None:
+        query = query.limit(limit)
+    projects = query.all()
     data = [ProjectOut.model_validate(project).model_dump(mode="json") for project in projects]
     return success_response(data)
 

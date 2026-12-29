@@ -66,7 +66,7 @@ class StructuredScoreRuleService:
             project_id,
             file_id,
             score_items,
-            source_file_type="doc",
+            source_file_type="pdf" if ext == ".pdf" else "doc",
             selection_hash=selection_hash,
             evaluation_task_id=evaluation_task_id,
         )
@@ -134,7 +134,7 @@ class StructuredScoreRuleService:
         parsed_rows: list[dict] = []
         for index, item in enumerate(score_items, start=1):
             structured = rule_structure_engine.parse(item.score_rule, item.max_score)
-            source_match = re.match(r"^\[(docx-table-\d+) 第(\d+)行\]", item.source_text or "")
+            source_match = re.match(r"^\[((?:docx|pdf)-table-\d+) 第(\d+)行\]", item.source_text or "")
             parsed_rows.append(
                 {
                     "source_file_type": source_file_type,

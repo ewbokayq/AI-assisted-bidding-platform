@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.workflow.lifecycle import evaluation_only
 from app.models.chunk_strategy_confirmation import ChunkStrategyConfirmation
 from app.models.project import Project
 from app.models.evaluation_task import EvaluationTask
@@ -125,6 +126,7 @@ def evaluation_preflight(
     project_id: int,
     tender_file_ids: str | None = Query(None, description="逗号分隔的招标文件 ID"),
     bid_file_ids: str | None = Query(None, description="逗号分隔的投标文件 ID"),
+    llm_model_id: str | None = None,
     db: Session = Depends(get_db),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -134,7 +136,7 @@ def evaluation_preflight(
     tender_ids = _parse_id_list(tender_file_ids) or []
     bid_ids = _parse_id_list(bid_file_ids) or []
     try:
-        payload = evaluation_preflight_service.run_preflight(db, project_id, tender_ids, bid_ids)
+        payload = evaluation_preflight_service.run_preflight(db, project_id, tender_ids, bid_ids, llm_model_id)
     except Exception as exc:
         logger.exception("一键评标前置校验失败：project_id=%s", project_id)
         friendly, detail = to_friendly_message(exc, default="前置校验失败")
@@ -172,7 +174,7 @@ def evaluation_versions(project_id: int, db: Session = Depends(get_db)):
 
     tasks = (
         db.query(EvaluationTask)
-        .filter(EvaluationTask.project_id == project_id)
+        .filter(EvaluationTask.project_id == project_id, evaluation_only(EvaluationTask.selection_hash))
         .order_by(EvaluationTask.update_time.desc())
         .all()
     )

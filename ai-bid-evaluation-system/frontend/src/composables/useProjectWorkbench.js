@@ -32,6 +32,7 @@ import {
   stepStatusType,
   stepStatusClass
 } from '../utils/workbenchDisplay'
+import { normalizeWorkbenchTab } from '../utils/workbenchNavigation'
 import { useWorkbenchPolling } from './useWorkbenchPolling'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -149,11 +150,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     initialTab = 'info',
     onProjectLoadError = null
   } = options || {}
-  const activeTab = ref(
-    ['info', 'evaluation', 'results', 'report'].includes(String(initialTab || ''))
-      ? String(initialTab)
-      : 'info'
-  )
+  const activeTab = ref(normalizeWorkbenchTab(initialTab))
   const uploadFileType = ref('tender')
   // ElementPlus Upload 的受控文件列表（用于支持一次多文件选择、上传后清空）
   const uploadFileList = ref([])
@@ -375,7 +372,8 @@ export function useProjectWorkbench(projectId, options = {}) {
   let stepFilePickResolver = null
   let taskRequest = 0
   let evaluationPollInFlight = false
-  let evaluationRunInFlight = false
+  const launchMode = ref(null)
+  const showAllHistory = ref(false)
   let evaluationPollWarningShown = false
   let evaluationStatusLoadSeq = 0
   let evaluationStatusLoadPromise = null
@@ -589,14 +587,24 @@ export function useProjectWorkbench(projectId, options = {}) {
     if (!selectionMatchesEvaluationTask.value) {
       return 'not_started'
     }
-    // Extra guard: never treat another model config's completed task as current draft completed.
+    const live = evaluationTask.value.raw_status || evaluationTask.value.status
+    if (live === 'running' || live === 'awaiting_confirmation') return live
     if (evaluationTask.value?.config_mismatch || evaluationTask.value?.is_draft_pending) {
       return 'not_started'
     }
-    return evaluationTask.value?.raw_status || evaluationTask.value?.status || 'not_started'
+    return live || 'not_started'
+  })
+
+  const isViewingLiveBoundHistoryRun = computed(() => {
+    if (!isViewingHistory.value || !selectedHistoryRunId.value) return false
+    const liveId = liveHistoryRunId.value
+    return Boolean(liveId && Number(liveId) === Number(selectedHistoryRunId.value))
   })
 
   const evaluationRawStatus = computed(() => {
+    if (isViewingLiveBoundHistoryRun.value && ['running', 'awaiting_confirmation'].includes(liveEvaluationRawStatus.value)) {
+      return liveEvaluationRawStatus.value
+    }
     if (isViewingHistory.value && historyTaskView.value) {
       return historyTaskView.value.raw_status || historyTaskView.value.status || 'completed'
     }
@@ -658,7 +666,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   })
 
   const evaluationStatusHint = computed(() => {
-    if (isViewingHistory.value) {
+    if (isViewingHistory.value && !isViewingLiveBoundHistoryRun.value) {
       const summary = selectedHistorySummary.value
       const title = summary?.title || '历史评标'
       const combo =
@@ -2263,7 +2271,9 @@ export function useProjectWorkbench(projectId, options = {}) {
       return
     }
 
+    const seq = historyLoadSeq
     const match = await refreshEvaluationHistoryMatch({ silent: true })
+    if (seq !== historyLoadSeq) return
     const latestSameId = match?.latest_same_config_history_run_id
       ? Number(match.latest_same_config_history_run_id)
       : null
@@ -2310,7 +2320,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     const selection = historyLoadSeq
     evaluationHistoryLoading.value = !silent
     try {
-      const result = await listEvaluationHistory(projectId, { silent })
+      const result = await listEvaluationHistory(projectId, { silent, includeAllExecutions: showAllHistory.value })
       if (request !== historyRequest) return
       const groups = result.data?.groups || []
       const items = result.data?.items || []
@@ -2872,7 +2882,8 @@ export function useProjectWorkbench(projectId, options = {}) {
           projectId,
           {
             tenderFileIds: tenderIds,
-            bidFileIds: bidIds
+            bidFileIds: bidIds,
+            modelSelection: evaluationModelSelection.value
           },
           { silent, skipErrorToast: silent }
         )
@@ -2925,135 +2936,85 @@ export function useProjectWorkbench(projectId, options = {}) {
     }
   }
 
-  const buildHistoryConfirmMessage = (match) => {
-    const currentLlm = normalizeModelDisplayName(match?.requested_models?.llm || '当前模型')
-    const historical = (match?.historical_llm_labels || []).map((item) => normalizeModelDisplayName(item))
-    const comboNo = match?.file_combo_no
-      ? `历史评标组合#${String(match.file_combo_no).padStart(3, '0')}`
-      : '该文件组合'
-    const historyLines = (match?.items || []).slice(0, 8).map((item) => {
-      const llm = normalizeModelDisplayName(item?.models?.llm || '未知模型')
-      const seq = item.run_seq ? `第${item.run_seq}次` : `执行#${String(item.display_no || 0).padStart(3, '0')}`
-      return `${llm}，${seq}，已完成`
-    })
-    const historyBlock = historyLines.length
-      ? `\n\n${comboNo}下的历史评标记录：\n${historyLines.join('\n')}`
-      : ''
-
-    if (match?.same_model_config && !match?.different_model_config) {
-      return {
-        title: '确认重新评标',
-        message:
-          `该文件组合已经使用${currentLlm}完成过评标。是否重新执行一次新的评标？\n` +
-          `历史使用的模型：${historical.join('、') || currentLlm}\n` +
-          `当前选择的模型：${currentLlm}\n` +
-          `本次将生成新的评标记录，不会覆盖旧历史。` +
-          historyBlock
+  const bindAcceptedEvaluation = (result) => {
+    // Reused task ID, new execution. Bind immediately, before any poll can
+    // merge the old 100% progress, report or outline confirmation into it.
+    ++taskRequest
+    ++historyLoadSeq
+    ++historyMatchSeq
+    clearHistorySelectionForConfigMismatch()
+    closeHistoryBoundDialogs()
+    chunkModeDialogVisible.value = false
+    evaluationTask.value = result.data
+    rememberExecutionProgress(result.data)
+    const acceptedId = liveHistoryRunId.value
+    if (acceptedId) {
+      selectedHistoryRunId.value = acceptedId
+      historyTaskView.value = { ...result.data, is_history: true, is_active: true }
+      try {
+        sessionStorage.setItem(HISTORY_STORAGE_KEY, String(acceptedId))
+      } catch {
+        /* Session storage is optional. */
       }
+      startHistoryPolling()
     }
-
-    if (match?.same_model_config && match?.different_model_config) {
-      return {
-        title: '确认使用当前模型重新评标',
-        message:
-          `该文件组合此前已使用${historical.join('、')}完成评标，其中也包含与当前相同的模型配置。\n` +
-          `当前选择的大语言模型为${currentLlm}。\n` +
-          `是否继续并生成新的独立评标记录？` +
-          historyBlock
-      }
-    }
-
-    if (historical.length > 1) {
-      return {
-        title: '确认使用新模型评标',
-        message:
-          `该文件组合此前已使用${historical.join('、')}完成评标。本次选择${currentLlm}，是否继续？\n` +
-          `继续后将创建新的评标执行，不会复用旧模型评分结果。` +
-          historyBlock
-      }
-    }
-
-    return {
-      title: '确认使用新模型评标',
-      message:
-        `检测到当前文件组合此前已经使用${historical[0] || '其他模型'}完成过评标。\n` +
-        `当前选择的大语言模型为${currentLlm}，与历史使用的模型不同。\n` +
-        `是否继续使用${currentLlm}对该文件组合重新进行AI评标？` +
-        historyBlock
-    }
+    evaluationStuckWarning.value = false
+    evaluationProgressUnchangedSince.value = Date.now()
+    evaluationPollWarningShown = false
+    ElMessage.success(result.message || '任务已开始')
+    startEvaluationPolling()
+    loadEvaluationHistory({ silent: true, refreshSelected: true })
+    refreshEvaluationHistoryMatch({ silent: true })
   }
 
-  const handleStartEvaluation = async (force) => {
-    if (evaluationRunInFlight || evaluationStarting.value) {
-      return
+  const handleStartEvaluation = async (force = false) => {
+    if (evaluationStarting.value || evaluationResetting.value) return
+    pruneEvaluationFileSelection()
+    if (!canStartEvaluation.value) return ElMessage.warning('请至少选择1个招标文件和1个投标文件')
+    if (isLiveEvaluationRunning.value) return ElMessage.warning('当前文件组合正在执行AI评标')
+    if (!force && !canStartOneClickEvaluation.value) {
+      return ElMessage.warning('请先确认切片方式或文档大纲')
+    }
+    if (evaluationModelCatalog.value?.llmUnavailable || !evaluationModelSelection.value?.selected?.llm) {
+      return ElMessage.warning('请在评标模型选择中确认可用的大语言模型')
     }
 
-    evaluationRunInFlight = true
+    const draft = () => JSON.stringify({
+      tenderFileIds: selectedTenderFileIds.value,
+      bidFileIds: selectedBidFileIds.value,
+      modelSelection: evaluationModelSelection.value
+    })
+    const submitted = draft()
+    const config = JSON.parse(submitted)
     evaluationStarting.value = true
+    launchMode.value = force ? 'all' : 'one'
     let runSubmitted = false
-
     try {
-      pruneEvaluationFileSelection()
-      if (!canStartEvaluation.value) {
-        ElMessage.warning('请至少选择1个招标文件和1个投标文件')
-        return
-      }
-      if (!force && !canStartOneClickEvaluation.value) {
-        if (isEvaluationAwaitingConfirmation.value) {
-          ElMessage.warning('请先选择切片方式，或确认按章节切片的大纲')
-        } else {
-          ElMessage.warning('当前待执行配置暂不可启动，请检查文件与模型选择')
-        }
-        return
-      }
-
-      if (evaluationModelCatalog.value?.llmUnavailable || !evaluationModelSelection.value?.selected?.llm) {
-        ElMessage.warning('当前没有可用的大语言模型，请先在评标模型选择中确认可用模型')
-        return
-      }
-
-      const match = (await refreshEvaluationHistoryMatch({ silent: true })) || evaluationHistoryMatch.value
-      let rerunAll = !!force
-
-      if (match?.matched) {
-        const { title, message } = buildHistoryConfirmMessage(match)
-        try {
-          await ElMessageBox.confirm(message, title, {
-            type: 'warning',
-            confirmButtonText: '继续',
-            cancelButtonText: '取消',
-            distinguishCancelAndClose: true
-          })
-        } catch {
-          return
-        }
-        // History exists → always create a new independent execution.
-        rerunAll = true
-      } else if (force) {
+      // Full restarts never need to fetch previous scores or match model versions.
+      const match = force ? null : await refreshEvaluationHistoryMatch({ silent: true })
+      if (force || match?.matched || liveEvaluationRawStatus.value === 'completed') {
+        const llm = normalizeModelDisplayName(match?.requested_models?.llm || config.modelSelection.selected.llm)
+        const notice = liveEvaluationRawStatus.value === 'awaiting_confirmation'
+          ? '这会结束当前待确认的流程。'
+          : ''
         try {
           await ElMessageBox.confirm(
-            '重新执行会清理当前文件组合下的：\n\n• 旧切片\n• 旧证据\n• 旧AI评分\n• 旧报告\n\n确认后继续。历史快照（如有）不会被删除。',
-            '确认重新全部执行',
-            { type: 'warning', confirmButtonText: '确认重新执行', cancelButtonText: '取消' }
-          )
-        } catch {
-          return
-        }
-      } else if (liveEvaluationRawStatus.value === 'completed') {
-        // Same live task completed but history match missed — still require explicit re-run.
-        rerunAll = true
-        try {
-          await ElMessageBox.confirm(
-            '当前模型配置下该文件组合已完成评标。是否重新执行一次新的评标？\n本次将生成新的评标记录。',
-            '确认重新评标',
-            { type: 'warning', confirmButtonText: '继续', cancelButtonText: '取消' }
+            notice + '将使用 ' + llm + ' 从第一步重新评标，历史结果和人工评分均会保留。',
+            force ? '重新全部执行' : '重新评标',
+            { type: 'warning', confirmButtonText: '开始新一轮评标', cancelButtonText: '取消' }
           )
         } catch {
           return
         }
       }
 
-      const preflight = await fetchEvaluationPreflight({ silent: true })
+      const { data: preflight } = await getEvaluationPreflight(projectId, config, {
+        silent: true, skipErrorToast: true
+      })
+      if (submitted !== draft()) {
+        ElMessage.warning('文件或模型选择已变化，请确认后重新启动')
+        return
+      }
       if (!preflight?.ready) {
         const failedChecks = (preflight?.checks || [])
           .filter((item) => !item.passed)
@@ -3063,42 +3024,14 @@ export function useProjectWorkbench(projectId, options = {}) {
         return
       }
 
-      const tenderFileIds = [...selectedTenderFileIds.value]
-      const bidFileIds = [...selectedBidFileIds.value]
-      const result = await runEvaluation(projectId, {
-        tenderFileIds,
-        bidFileIds,
-        rerunAll,
-        modelSelection: evaluationModelSelection.value
-      })
+      const result = await runEvaluation(projectId, { ...config, rerunAll: force })
       runSubmitted = true
-      evaluationTask.value = {
-        ...result.data,
-        status: result.data?.status || 'running',
-        raw_status: result.data?.raw_status || result.data?.status || 'running'
+      if (submitted !== draft()) {
+        ElMessage.success('任务已提交，请在历史评标组合中查看进度')
+        loadEvaluationHistory({ silent: true })
+        return
       }
-      evaluationStuckWarning.value = false
-      evaluationProgressUnchangedSince.value = Date.now()
-      evaluationPollWarningShown = false
-      ElMessage.success(result.message || '任务已开始')
-      const acceptedHistoryRunId =
-        result.data?.history_run_id || result.data?.context?.history_run_id || null
-      startEvaluationPolling()
-      fetchEvaluationPreflight({ silent: true })
-      await loadEvaluationHistory({ silent: true })
-      if (acceptedHistoryRunId) {
-        await selectHistoryRun(acceptedHistoryRunId, {
-          force: true,
-          skipConfigSync: true,
-          reason: 'accepted_run'
-        })
-        startHistoryPolling()
-      } else {
-        exitHistoryView()
-      }
-      fetchFiles({ silent: true }).catch((error) => {
-        logRequestError(error, '评标启动后刷新文件列表失败')
-      })
+      bindAcceptedEvaluation(result)
     } catch (error) {
       logRequestError(error, '一键AI评标启动失败')
       if (runSubmitted) {
@@ -3116,7 +3049,7 @@ export function useProjectWorkbench(projectId, options = {}) {
         }
       }
     } finally {
-      evaluationRunInFlight = false
+      launchMode.value = null
       evaluationStarting.value = false
     }
   }
@@ -3228,12 +3161,7 @@ export function useProjectWorkbench(projectId, options = {}) {
         selectedBidFileIds.value,
         { historyRunId: liveHistoryRunId.value || selectedHistoryRunId.value || null }
       )
-      ++taskRequest
-      evaluationTask.value = result.data
-      syncEvaluationFileSelection()
-      ElMessage.success(result.message || '已重新执行')
-      startEvaluationPolling()
-      fetchFiles()
+      bindAcceptedEvaluation(result)
     } finally {
       evaluationStarting.value = false
     }
@@ -3263,12 +3191,6 @@ export function useProjectWorkbench(projectId, options = {}) {
     }
     return map[step.key] || []
   }
-
-  const isViewingLiveBoundHistoryRun = computed(() => {
-    if (!isViewingHistory.value || !selectedHistoryRunId.value) return false
-    const liveId = liveHistoryRunId.value
-    return Boolean(liveId && Number(liveId) === Number(selectedHistoryRunId.value))
-  })
 
   const showHistoryStepSummaryDialog = (view, step) => {
     historyStepViewTitle.value = `历史步骤：${step?.name || view?.step?.name || step?.key || ''}`
@@ -3982,12 +3904,14 @@ export function useProjectWorkbench(projectId, options = {}) {
   // 文档大纲识别完成、区域1已有大纲结果后，自动弹出确认弹窗。
   watch(
     () => [
-      evaluationTask.value?.task_id || evaluationTask.value?.id,
+      liveHistoryRunId.value || evaluationTask.value?.task_id || evaluationTask.value?.id,
       evaluationRawStatus.value,
+      activeTab.value,
       evaluationTask.value?.pending_action,
       (evaluationTask.value?.steps || []).map((step) => `${step.key}:${step.status}`).join('|')
     ],
     ([taskId, status]) => {
+      if (activeTab.value !== 'evaluation' || !selectionMatchesEvaluationTask.value) return
       if (shouldAutoOpenChunkModeDialog(evaluationTask.value)) {
         if (!taskId) return
         const key = `${taskId}:chunk-mode`
@@ -4149,6 +4073,8 @@ export function useProjectWorkbench(projectId, options = {}) {
     evaluationStatusHint,
     effectiveEvaluationStatus,
     evaluationStarting,
+    launchMode,
+    showAllHistory,
     evaluationResetting,
     evaluationStuckWarning,
     evaluationSteps,

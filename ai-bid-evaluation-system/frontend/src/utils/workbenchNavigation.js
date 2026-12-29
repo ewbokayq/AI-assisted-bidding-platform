@@ -1,6 +1,6 @@
 /** Project workbench tab + top-nav helpers. URL query `tab` is the source of truth. */
 
-export const WORKBENCH_TABS = Object.freeze(['info', 'evaluation', 'results', 'report'])
+export const WORKBENCH_TABS = Object.freeze(['info', 'evaluation', 'results', 'compare', 'report'])
 export const DEFAULT_WORKBENCH_TAB = 'info'
 export const REMOVED_WORKBENCH_TABS = Object.freeze(['tools', 'auxiliary', 'assist', 'function'])
 

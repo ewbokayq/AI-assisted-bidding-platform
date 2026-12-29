@@ -148,7 +148,6 @@ async def upload_file(
     if not project:
         return error_response("项目不存在", code=404, status_code=404)
 
-    # Tender uploads are Excel-only; bid uploads keep the existing unrestricted formats.
     if file_type == "tender":
         try:
             validate_tender_upload_filename(file.filename)

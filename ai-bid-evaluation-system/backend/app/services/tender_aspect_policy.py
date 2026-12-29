@@ -1,7 +1,6 @@
 """Tender-file upload policy and aspect naming helpers.
 
-Tender files are Excel-only. Each tender Excel maps to one top-level scoring aspect
-keyed by tender file ID; the display name comes from the filename stem.
+Each tender file is identified by file ID, independently of its display name.
 Bid-file formats are intentionally unconstrained here.
 """
 
@@ -10,8 +9,9 @@ from __future__ import annotations
 from pathlib import Path
 
 TENDER_EXCEL_EXTENSIONS = {".xlsx", ".xls"}
-TENDER_UPLOAD_HINT = "仅支持 Excel 文件（.xlsx、.xls）"
-TENDER_UNSUPPORTED_MESSAGE = "招标文件格式不支持，仅支持 Excel 文件（.xlsx、.xls）"
+TENDER_EXTENSIONS = TENDER_EXCEL_EXTENSIONS | {".doc", ".docx", ".pdf"}
+TENDER_UPLOAD_HINT = "支持 Excel（.xlsx、.xls）、Word（.docx、.doc）和 PDF（.pdf）"
+TENDER_UNSUPPORTED_MESSAGE = f"招标文件格式不支持，{TENDER_UPLOAD_HINT}"
 
 
 def normalize_extension(filename: str | None, *, file_ext: str | None = None) -> str:
@@ -30,13 +30,13 @@ def is_allowed_tender_excel(filename: str | None, *, file_ext: str | None = None
 def validate_tender_upload_filename(filename: str | None, *, file_ext: str | None = None) -> str:
     """Return normalized extension or raise ValueError for unsupported tender formats."""
     ext = normalize_extension(filename, file_ext=file_ext)
-    if ext not in TENDER_EXCEL_EXTENSIONS:
+    if ext not in TENDER_EXTENSIONS:
         raise ValueError(TENDER_UNSUPPORTED_MESSAGE)
     return ext
 
 
 def aspect_name_from_filename(filename: str | None, *, tender_file_id: int | None = None) -> str:
-    """Display name for the scoring aspect: filename without .xlsx/.xls."""
+    """Display name for the scoring aspect: filename without extension."""
     raw = (filename or "").strip()
     stem = Path(raw).stem.strip() if raw else ""
     if stem:

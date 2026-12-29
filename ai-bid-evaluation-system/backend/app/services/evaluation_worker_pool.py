@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, defer
-from app.workflow.lifecycle import LeaseLost
+from app.workflow.lifecycle import COMPARISON_PREFIX, LeaseLost
 
 from app.core.config import settings
 from app.core.database import SessionLocal
@@ -385,6 +385,11 @@ class EvaluationWorkerPool:
                 return
 
             from app.services.evaluation_workflow_service import evaluation_workflow_service
+
+            if run.selection_hash.startswith(COMPARISON_PREFIX):
+                from app.services.comparison_service import execute_comparison
+                execute_comparison(db, task, run, owner)
+                return
 
             # After claim, status is already "running". Infer resume from prior success steps.
             steps = evaluation_history_service._load_json(run.steps_json, [])

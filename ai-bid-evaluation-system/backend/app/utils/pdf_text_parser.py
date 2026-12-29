@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ def parse_pdf_text_and_tables(source_path: Path) -> dict[str, Any]:
             page_text = (fitz_page.get_text("text") or "").strip()
 
             plumber_page = pdf_tables.pages[page_idx] if page_idx < len(pdf_tables.pages) else None
-            raw_tables = plumber_page.extract_tables() if plumber_page is not None else []
+            raw_tables = plumber_page.find_tables() if plumber_page is not None else []
             page_blocks: list[dict[str, Any]] = []
             position_order = 0
             tables_text_parts: list[str] = []
@@ -49,9 +50,9 @@ def parse_pdf_text_and_tables(source_path: Path) -> dict[str, Any]:
                     )
                 )
 
-            for table_rows in raw_tables or []:
-                normalized_rows = _normalize_table_rows(table_rows)
-                if not normalized_rows:
+            for table in raw_tables or []:
+                normalized_rows = _normalize_table_rows(table.extract())
+                if not any(any(row) for row in normalized_rows):
                     continue
                 table_counter += 1
                 table_id = f"pdf-table-{table_counter:03d}"
@@ -60,6 +61,7 @@ def parse_pdf_text_and_tables(source_path: Path) -> dict[str, Any]:
                     page_no=page_no,
                     rows=normalized_rows,
                 )
+                structured["structured_table_json"]["merged_cells"] = _merged_ranges(table, normalized_rows)
                 plain_text = structured.get("plain_text") or ""
                 markdown_table = structured.get("markdown_table") or ""
                 title = structured.get("title") or f"PDF表格{table_counter}"
@@ -105,6 +107,7 @@ def parse_pdf_text_and_tables(source_path: Path) -> dict[str, Any]:
 
     return {
         "parser": "pymupdf_pdfplumber",
+        "table_geometry": True,
         "file_type": "pdf",
         "document_type": "pdf",
         "total_pages": total_pages,
@@ -161,9 +164,27 @@ def _normalize_table_rows(table_rows: list[list[Any | None]]) -> list[list[str]]
         if not isinstance(row, list):
             continue
         values = [str(cell or "").strip() for cell in row]
-        if any(values):
-            normalized.append(values)
+        normalized.append(values)  # Preserve physical row numbers for merged cells and citations.
     return normalized
+
+
+def _merged_ranges(table, rows: list[list[str]]) -> list[dict]:
+    """Use actual borders: an empty PDF cell alone does not prove a merge."""
+    xs = sorted({cell[0] for cell in table.cells})
+    ys = sorted({cell[1] for cell in table.cells})
+    merged = []
+    for y, row in enumerate(table.rows):
+        for x, cell in enumerate(row.cells):
+            if not cell:
+                continue
+            right = bisect_left(xs, cell[2] - 0.1)
+            bottom = bisect_left(ys, cell[3] - 0.1)
+            if right > x + 1 or bottom > y + 1:
+                merged.append({
+                    "range": f"{_column_letter(x + 1)}{y + 1}:{_column_letter(right)}{bottom}",
+                    "value": rows[y][x],
+                })
+    return merged
 
 
 def _build_structured_table(*, table_id: str, page_no: int, rows: list[list[str]]) -> dict[str, Any]:

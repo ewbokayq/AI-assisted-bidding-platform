@@ -386,6 +386,7 @@ class EvidenceRerankService:
             query_embedding,
             top_k=top_k,
             selection_hash=index_scope(db, getattr(score_item, "selection_hash", None)),
+            file_ids=bid_file_id_set,
         )
         if not matches:
             return []

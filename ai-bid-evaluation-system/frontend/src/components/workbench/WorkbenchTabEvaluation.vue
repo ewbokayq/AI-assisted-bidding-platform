@@ -14,8 +14,8 @@
         class="history-hint file-combo-history-hint"
       />
       <el-alert
-        v-if="wb?.isViewingHistory"
-        title="当前正在查看历史评标。上方文件选择与模型勾选用于新建评标，不会被历史查看覆盖。"
+        v-if="viewingArchive"
+        title="当前展示历史执行。重新评标将使用上方选择的文件和模型，原有结果会保留。"
         type="info"
         show-icon
         :closable="false"
@@ -29,7 +29,7 @@
       <template #header>
         <div class="section-header">
           <span>流程控制</span>
-          <el-tag v-if="wb?.isViewingHistory" size="small" type="warning">历史查看（只读）</el-tag>
+          <el-tag v-if="viewingArchive" size="small" type="warning">历史查看（只读）</el-tag>
         </div>
       </template>
       <el-alert
@@ -51,16 +51,16 @@
         <el-button
           type="primary"
           size="large"
-          :loading="wb.evaluationStarting"
-          :disabled="!wb.canStartOneClickEvaluation || wb.evaluationStarting || wb.evaluationModelCatalog?.llmUnavailable"
+          :loading="wb.launchMode === 'one'"
+          :disabled="!wb.canStartOneClickEvaluation || wb.evaluationStarting || wb.evaluationResetting || wb.evaluationModelCatalog?.llmUnavailable"
           @click="wb.handleStartEvaluation(false)"
         >
           {{ wb.isLiveEvaluationRunning ? '执行中' : '一键AI评标' }}
         </el-button>
         <el-button
           size="large"
-          :loading="wb.evaluationStarting"
-          :disabled="!wb.canRerunAllEvaluation || wb.evaluationStarting || wb.evaluationModelCatalog?.llmUnavailable"
+          :loading="wb.launchMode === 'all'"
+          :disabled="!wb.canRerunAllEvaluation || wb.evaluationStarting || wb.evaluationResetting || wb.evaluationModelCatalog?.llmUnavailable"
           @click="wb.handleStartEvaluation(true)"
         >
           重新全部执行
@@ -80,7 +80,7 @@
           plain
           type="danger"
           :loading="wb.evaluationResetting"
-          :disabled="!wb.canStartEvaluation || wb.isViewingHistory"
+          :disabled="!wb.canStartEvaluation || viewingArchive || wb.evaluationStarting"
           @click="wb.handleResetEvaluation"
         >
           重置流程状态
@@ -94,7 +94,7 @@
         </el-tag>
       </div>
       <el-alert
-        v-if="wb.evaluationStuckWarning && !wb.isViewingHistory"
+        v-if="wb.evaluationStuckWarning && !viewingArchive"
         title="任务长时间未更新，可点击重置流程状态后重新执行。"
         type="warning"
         show-icon
@@ -102,7 +102,7 @@
         class="alert-block"
       />
       <el-alert
-        v-if="wb.evaluationTask?.error_message && wb.evaluationRawStatus === 'failed' && !wb.isViewingHistory"
+        v-if="wb.evaluationTask?.error_message && wb.evaluationRawStatus === 'failed' && !viewingArchive"
         :title="evaluationErrorFriendly"
         type="error"
         show-icon
@@ -287,6 +287,7 @@ import ModelSelectionPanel from './ModelSelectionPanel.vue'
 
 const wb = inject('wb', null)
 
+const viewingArchive = computed(() => wb?.isViewingHistory && !wb?.isViewingLiveBoundHistoryRun)
 const displayedTask = computed(() => wb?.displayedEvaluationTask || wb?.evaluationTask)
 
 function aiScoreProgress(row) {

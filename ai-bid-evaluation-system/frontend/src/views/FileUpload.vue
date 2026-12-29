@@ -4,7 +4,7 @@
       <div>
         <el-button link @click="goWorkbench">返回项目详情</el-button>
         <h2>{{ title }}</h2>
-        <p>请选择文件上传到当前项目，后续阶段将接入文档解析、Embedding 和评标分析。</p>
+        <p>上传后可用于评标或对标分析。</p>
       </div>
     </div>
 
@@ -13,7 +13,7 @@
         drag
         :auto-upload="false"
         :limit="1"
-        :accept="fileType === 'tender' ? '.xlsx,.xls' : undefined"
+        :accept="uploadAcceptForType(fileType)"
         :on-change="handleChange"
         :on-remove="handleRemove"
       >
@@ -21,11 +21,7 @@
         <div class="el-upload__text">拖拽文件到此处，或 <em>点击选择文件</em></div>
         <template #tip>
           <div class="el-upload__tip">
-            {{
-              fileType === 'tender'
-                ? '仅支持 Excel 文件（.xlsx、.xls）'
-                : '投标文件继续支持系统原有格式；当前阶段仅保存原始文件。'
-            }}
+            {{ uploadHintForType(fileType) }}
           </div>
         </template>
       </el-upload>
@@ -47,7 +43,7 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { uploadProjectFile } from '../api/files'
-import { validateUploadFile } from '../utils/fileUploadPolicy'
+import { validateUploadFile, uploadAcceptForType, uploadHintForType } from '../utils/fileUploadPolicy'
 import { buildProjectWorkbenchLocation, rememberLastProjectId } from '../utils/workbenchNavigation'
 
 const route = useRoute()

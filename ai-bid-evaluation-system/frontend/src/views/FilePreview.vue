@@ -33,7 +33,7 @@
     <main class="preview-main" v-loading="loading" :element-loading-text="loadingText">
       <iframe
         v-if="previewKind === 'pdf' && pdfUrl"
-        :src="pdfUrl"
+        :src="pdfUrl + pageFragment"
         class="preview-frame"
         title="附件 PDF 预览"
       />
@@ -77,6 +77,7 @@ const info = ref(null)
 const loading = ref(false)
 const error = ref('')
 const pdfUrl = ref('')
+const pageFragment = computed(() => /^\d+$/.test(route.query.page) ? '#page=' + route.query.page : '')
 const excelHtmlUrl = ref('')
 const previewKind = ref('')
 const sheets = ref([])

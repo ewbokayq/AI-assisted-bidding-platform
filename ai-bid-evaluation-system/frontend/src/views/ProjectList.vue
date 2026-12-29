@@ -1,115 +1,74 @@
 <template>
   <section>
-    <div class="page-header">
-      <div>
-        <h2>项目管理</h2>
-        <p>查看、创建和管理评标项目；进入项目后可在「评标项目」工作台中开展评标。</p>
-      </div>
-      <el-button type="primary" @click="dialogVisible = true">新增项目</el-button>
-    </div>
-
-    <div class="search-bar">
-      <el-input
-        v-model="keyword"
-        placeholder="请输入项目名称、招标单位或备注搜索"
-        clearable
-        class="search-input"
-        @keyup.enter="handleSearch"
-        @clear="handleReset"
-      />
-      <el-button type="primary" @click="handleSearch">搜索</el-button>
-      <el-button @click="handleReset">重置</el-button>
-    </div>
-
-    <el-card shadow="never">
-      <el-table v-loading="loading" :data="projects" empty-text="暂无项目">
-        <el-table-column prop="project_name" label="项目名称" min-width="220" />
-        <el-table-column prop="tender_unit" label="招标单位" min-width="180" />
-        <el-table-column prop="remark" label="备注" min-width="220" show-overflow-tooltip />
-        <el-table-column prop="create_time" label="创建时间" width="190" />
-        <el-table-column label="操作" width="180" fixed="right">
-          <template #default="{ row }">
-            <el-button type="primary" link @click="goDetail(row.id)">进入</el-button>
-            <el-button type="danger" link :disabled="deletingId === row.id" @click="confirmDelete(row)">
-              {{ deletingId === row.id ? '删除中…' : '删除' }}
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
-
-    <el-dialog v-model="dialogVisible" title="新增评标项目" width="520px">
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="92px">
-        <el-form-item label="项目名称" prop="project_name">
-          <el-input v-model="form.project_name" placeholder="请输入项目名称" />
-        </el-form-item>
-        <el-form-item label="招标单位" prop="tender_unit">
-          <el-input v-model="form.tender_unit" placeholder="请输入招标单位" />
-        </el-form-item>
-        <el-form-item label="备注" prop="remark">
-          <el-input v-model="form.remark" type="textarea" :rows="3" placeholder="可选" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="submitProject">保存</el-button>
-      </template>
-    </el-dialog>
+    <header class="list-heading">
+      <h1>项目管理</h1>
+      <el-button type="primary" :icon="Plus" @click="creating = true">新建项目</el-button>
+    </header>
+    <section class="project-panel">
+      <header class="project-toolbar">
+        <h2>{{ activeKeyword ? '搜索结果' : '全部项目' }}<small v-if="!loading && !failed">{{ projects.length }}</small></h2>
+        <form role="search" @submit.prevent="handleSearch">
+          <el-input v-model="keyword" :prefix-icon="Search" placeholder="项目名称、招标单位或备注" clearable @clear="handleReset" />
+          <el-button type="primary" native-type="submit">搜索</el-button>
+          <el-button @click="handleReset">重置</el-button>
+        </form>
+      </header>
+      <ProjectTable :projects="projects" :loading="loading" :empty-text="emptyText">
+        <template #empty>
+          <el-button v-if="failed" @click="fetchProjects">重新加载</el-button>
+          <el-button v-else-if="activeKeyword" @click="handleReset">显示全部项目</el-button>
+          <el-button v-else type="primary" @click="creating = true">新建项目</el-button>
+        </template>
+        <template #actions="{ project }">
+          <el-button type="danger" link :disabled="deletingId === project.id" @click="confirmDelete(project)">
+            {{ deletingId === project.id ? '删除中…' : '删除' }}
+          </el-button>
+        </template>
+      </ProjectTable>
+    </section>
+    <ProjectCreateDialog v-model="creating" @created="handleReset" />
   </section>
 </template>
 
 <script setup>
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
-
+import { Plus, Search } from '@element-plus/icons-vue'
+import { computed, onMounted, ref } from 'vue'
+import ProjectCreateDialog from '../components/ProjectCreateDialog.vue'
+import ProjectTable from '../components/ProjectTable.vue'
 import {
   cleanupOrphanedProjectFiles,
-  createProject,
   deleteProject,
   getProjectDeletePreview,
   getProjects
 } from '../api/projects'
 import { formatApiErrorMessage } from '../api/request'
-import {
-  buildProjectWorkbenchLocation,
-  clearLastProjectId,
-  readLastProjectId,
-  rememberLastProjectId
-} from '../utils/workbenchNavigation'
+import { clearLastProjectId, readLastProjectId } from '../utils/workbenchNavigation'
 
-const router = useRouter()
-const loading = ref(false)
-const submitting = ref(false)
+const loading = ref(true)
 const deletingId = ref(null)
-const dialogVisible = ref(false)
-const formRef = ref()
+const creating = ref(false)
 const projects = ref([])
 const keyword = ref('')
 const activeKeyword = ref('')
+const failed = ref(false)
+const emptyText = computed(() => failed.value ? '暂时无法加载项目' : activeKeyword.value ? '没有找到匹配项目' : '暂无项目')
 
-const form = reactive({
-  project_name: '',
-  tender_unit: '',
-  remark: ''
-})
-
-const rules = {
-  project_name: [{ required: true, message: '请输入项目名称', trigger: 'blur' }],
-  tender_unit: [{ required: true, message: '请输入招标单位', trigger: 'blur' }]
-}
-
+let searchId = 0
 const fetchProjects = async () => {
+  const current = ++searchId
   loading.value = true
+  failed.value = false
   try {
-    const params = {}
-    if (activeKeyword.value) {
-      params.keyword = activeKeyword.value
+    const result = await getProjects({ keyword: activeKeyword.value || undefined })
+    if (current === searchId) projects.value = result.data || []
+  } catch {
+    if (current === searchId) {
+      failed.value = true
+      projects.value = []
     }
-    const result = await getProjects(params)
-    projects.value = result.data || []
   } finally {
-    loading.value = false
+    if (current === searchId) loading.value = false
   }
 }
 
@@ -120,34 +79,7 @@ const handleSearch = () => {
 
 const handleReset = () => {
   keyword.value = ''
-  activeKeyword.value = ''
-  fetchProjects()
-}
-
-const resetForm = () => {
-  form.project_name = ''
-  form.tender_unit = ''
-  form.remark = ''
-  formRef.value?.clearValidate()
-}
-
-const submitProject = async () => {
-  await formRef.value.validate()
-  submitting.value = true
-  try {
-    await createProject({ ...form })
-    ElMessage.success('项目创建成功')
-    dialogVisible.value = false
-    resetForm()
-    fetchProjects()
-  } finally {
-    submitting.value = false
-  }
-}
-
-const goDetail = (id) => {
-  rememberLastProjectId(id)
-  router.push(buildProjectWorkbenchLocation(id, 'info'))
+  handleSearch()
 }
 
 const buildDeleteConfirmMessage = (row, preview) => {
@@ -233,31 +165,9 @@ onMounted(fetchProjects)
 </script>
 
 <style scoped>
-.page-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 20px;
-}
-
-.page-header h2 {
-  margin: 0 0 8px;
-  color: #111827;
-}
-
-.page-header p {
-  margin: 0;
-  color: #6b7280;
-}
-
-.search-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.search-input {
-  max-width: 420px;
-}
+.list-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.list-heading h1 { font-size: 24px; margin: 0; }
+small { padding: 2px 8px; margin-left: 10px; color: var(--wb-primary); background: var(--wb-primary-soft); border-radius: 12px; font-size: 13px; }
+form { width: min(460px, 100%); display: flex; gap: 8px; }
+form .el-button { margin: 0; }
 </style>

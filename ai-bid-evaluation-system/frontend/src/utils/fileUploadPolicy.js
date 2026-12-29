@@ -1,9 +1,8 @@
-/** Tender uploads are Excel-only; bid uploads keep existing unrestricted formats. */
-
 export const TENDER_EXCEL_EXTENSIONS = ['.xlsx', '.xls']
-export const TENDER_UPLOAD_ACCEPT = '.xlsx,.xls'
-export const TENDER_UPLOAD_HINT = '仅支持 Excel 文件（.xlsx、.xls）'
-export const TENDER_UNSUPPORTED_MESSAGE = '招标文件格式不支持，仅支持 Excel 文件（.xlsx、.xls）'
+const TENDER_EXTENSIONS = [...TENDER_EXCEL_EXTENSIONS, '.docx', '.doc', '.pdf']
+export const TENDER_UPLOAD_ACCEPT = TENDER_EXTENSIONS.join(',')
+export const TENDER_UPLOAD_HINT = '支持 Excel（.xlsx、.xls）、Word（.docx、.doc）和 PDF'
+export const TENDER_UNSUPPORTED_MESSAGE = '招标文件格式不支持。' + TENDER_UPLOAD_HINT
 export const BID_UPLOAD_HINT = '投标文件继续支持系统原有格式（如 PDF、Word、Excel 等）'
 
 export function getFileExtension(filename = '') {
@@ -18,7 +17,7 @@ export function isAllowedTenderExcel(filename) {
 }
 
 export function validateUploadFile(fileType, filename) {
-  if (fileType === 'tender' && !isAllowedTenderExcel(filename)) {
+  if (fileType === 'tender' && !TENDER_EXTENSIONS.includes(getFileExtension(filename))) {
     return TENDER_UNSUPPORTED_MESSAGE
   }
   return null

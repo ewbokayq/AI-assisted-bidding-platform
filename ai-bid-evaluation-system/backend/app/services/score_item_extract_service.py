@@ -378,8 +378,9 @@ class ScoreItemExtractService:
             raise ValueError("文件不存在")
         if uploaded_file.file_type != "tender":
             raise ValueError("只有招标文件可以提取评分项")
-        # New projects only accept tender Excel; keep a clear extract-time guard.
-        validate_tender_upload_filename(
+        if uploaded_file.project_id != project_id:
+            raise ValueError("项目与招标文件不匹配")
+        extension = validate_tender_upload_filename(
             uploaded_file.original_filename,
             file_ext=uploaded_file.file_ext,
         )
@@ -417,48 +418,37 @@ class ScoreItemExtractService:
                 evaluation_task_id=evaluation_task_id,
             )
 
-        chunks = (
-            db.query(DocumentChunk)
-            .filter(chunk_filter(db, [tender_file_id], selection_hash))
-            .order_by(DocumentChunk.chunk_index.asc())
-            .all()
-        )
-        if not chunks:
-            raise ValueError("请先生成切片")
-
-        candidate_chunks = self._select_candidate_chunks(chunks)
-        if not candidate_chunks:
-            candidate_chunks = chunks[: min(len(chunks), 8)]
-
-        logger.info(
-            "提取评分规则上下文：project_id=%s tender_file_id=%s chunks=%s candidate_chunks=%s",
-            project_id,
-            tender_file_id,
-            len(chunks),
-            len(candidate_chunks),
-        )
-
-        user_prompt = self._build_user_prompt(candidate_chunks)
-        quality_warnings: list[str] = []
-        parsed_document = db.query(ParsedDocument).filter(ParsedDocument.file_id == tender_file_id).first()
-        score_tables = []
-        if parsed_document and parsed_document.json_path and (uploaded_file.file_ext or "").lower() in {".doc", ".docx"}:
-            score_tables = load_score_tables(parsed_document.json_path)
+        candidate_chunks = []
         try:
-            logger.info("调用内网 LLM 开始：project_id=%s tender_file_id=%s", project_id, tender_file_id)
-            table_items, quality_warnings = extract_score_tables(score_tables) if score_tables else ([], [])
-            if table_items:
-                raw_response = json.dumps({"score_items": table_items}, ensure_ascii=False)
-            else:
-                if score_tables:
-                    quality_warnings.append("结构化表格未产出有效规则，已尝试原有文本提取，结果需重点核对")
-                raw_response = llm_client.chat(
+            parsed = db.query(ParsedDocument).filter(ParsedDocument.file_id == tender_file_id).first()
+            tables = (load_score_tables(parsed.json_path, source_path=uploaded_file.file_path)
+                      if parsed and parsed.json_path else [])
+            raw_items, quality_warnings = extract_score_tables(tables)
+            if not raw_items:
+                if tables and any("score" in table["roles"] for table in tables):
+                    raise ValueError("评分表未提取到有原文依据的分值，请核对表格或转换为 Excel 后重试")
+                quality_warnings.append("未能从表格结构确认评分项，已使用文本提取，请核对原文、分值和完整性")
+                chunks = (
+                    db.query(DocumentChunk)
+                    .filter(chunk_filter(db, [tender_file_id], selection_hash))
+                    .order_by(DocumentChunk.chunk_index.asc())
+                    .all()
+                )
+                if not chunks:
+                    raise ValueError("未找到可读取的评分表或正文切片，请核实文件和扫描件文字识别结果")
+                candidate_chunks = self._select_candidate_chunks(chunks) or chunks[:8]
+                response = llm_client.chat(
                     system_prompt=self.SYSTEM_PROMPT,
-                    user_prompt=user_prompt,
+                    user_prompt=self._build_user_prompt(candidate_chunks),
                     temperature=0.1,
                     json_mode=True,
                 )
-            logger.info("内网 LLM 返回成功：project_id=%s tender_file_id=%s", project_id, tender_file_id)
+                raw_items = self._extract_raw_items(self._parse_json_response(response))
+                if not isinstance(raw_items, list):
+                    raise ValueError("内网大模型返回 JSON 中缺少评分项数组")
+        except ValueError:
+            db.rollback()
+            raise
         except TimeoutError:
             db.rollback()
             logger.exception(
@@ -482,67 +472,38 @@ class ScoreItemExtractService:
             )
             raise ValueError(f"评分规则提取处理失败（{type(exc).__name__}）") from exc
 
-        if not raw_response.strip():
-            db.rollback()
-            raise ValueError("内网大模型返回为空，无法提取评分项")
-
-        try:
-            payload = self._parse_json_response(raw_response)
-        except ValueError:
-            db.rollback()
-            raise
-        raw_items = self._extract_raw_items(payload)
-        if not isinstance(raw_items, list):
-            db.rollback()
-            raise ValueError(f"内网大模型返回 JSON 中缺少评分项数组：{self._summarize(raw_response)}")
-
+        # History and reports summarize a single root for each tender file.
+        aspect = aspect_name_from_filename(uploaded_file.original_filename, tender_file_id=tender_file_id)[:100]
+        root = ScoreRuleNode(
+            project_id=project_id, evaluation_task_id=evaluation_task_id, selection_hash=selection_hash,
+            file_id=tender_file_id, level=1, node_type="category", category=aspect,
+            title=aspect, max_score=Decimal(0),
+        )
+        db.add(root)
+        db.flush()
         score_items = []
-        category_nodes = {}
         parent_nodes = {}
         for index, item in enumerate(raw_items, start=start_index):
             if not isinstance(item, dict):
                 continue
-            category = self._clean_text(item.get("category")) or "其他"
+            category = self._clean_text(item.get("category"))[:100] or "其他"
             item_name = self._clean_text(item.get("item_name") or item.get("title")) or f"评分项{index}"
-            # Structured DOCX rows have a table/row location, but no reliable PDF-style page.
+            item_name = item_name[:255]
             source_chunk = None if item.get("source_table_id") else self._find_source_chunk(item, candidate_chunks)
-            category_node = category_nodes.get(category)
-            if category_node is None:
-                category_node = ScoreRuleNode(
-                    project_id=project_id,
-                    evaluation_task_id=evaluation_task_id,
-                    selection_hash=selection_hash,
-                    file_id=tender_file_id,
-                    parent_id=None,
-                    level=1,
-                    node_type="category",
-                    category=category,
-                    title=category,
-                    max_score=Decimal("0"),
-                    score_rule=None,
-                    evidence_required=None,
-                    source_text=None,
-                    source_page_start=None,
-                    source_page_end=None,
-                )
-                db.add(category_node)
-                db.flush()
-                category_nodes[category] = category_node
-
             max_score = self._parse_decimal(item.get("max_score"))
             score_rule = self._clean_text(item.get("score_rule"))
             evidence_required = self._clean_text(item.get("evidence_required"))
             source_text = self._clean_text(item.get("source_text"))
             source_page_start = self._as_int(item.get("source_page_start")) or (source_chunk.page_start if source_chunk else None)
             source_page_end = self._as_int(item.get("source_page_end")) or (source_chunk.page_end if source_chunk else None)
-            parent_id = category_node.id
+            root.max_score += max_score
+            parent_id = root.id
             parent_path = item.get("parent_path") if isinstance(item.get("parent_path"), list) else []
             if not parent_path and self._clean_text(item.get("parent_title")):
                 parent_path = [self._clean_text(item.get("parent_title"))]
+            parent_path = [self._clean_text(name)[:500] for name in [category, *parent_path]]
+            parent_path = list(dict.fromkeys(name for name in parent_path if name and name != aspect))
             for depth, parent_title in enumerate(parent_path, start=1):
-                parent_title = self._clean_text(parent_title)
-                if not parent_title or parent_title == category:
-                    continue
                 key = (category, tuple(parent_path[:depth]))
                 parent_node = parent_nodes.get(key)
                 if parent_node is None:
@@ -557,6 +518,7 @@ class ScoreItemExtractService:
                     db.add(parent_node)
                     db.flush()
                     parent_nodes[key] = parent_node
+                parent_node.max_score += max_score
                 parent_id = parent_node.id
             node = ScoreRuleNode(
                 project_id=project_id,
@@ -603,11 +565,7 @@ class ScoreItemExtractService:
 
         if quality_warnings:
             cleanup["quality_warnings"] = quality_warnings
-            for category, category_node in category_nodes.items():
-                related = [warning for warning in quality_warnings if
-                           any(part in warning for part in re.findall(r"docx-table-\d+", category))]
-                if related:
-                    category_node.source_text = "提取质量提示：" + "；".join(related[:5])
+            root.source_text = "提取质量提示：" + "；".join(quality_warnings[:5])
 
         try:
             db.commit()
@@ -624,7 +582,7 @@ class ScoreItemExtractService:
                 project_id,
                 tender_file_id,
                 score_items,
-                source_file_type="doc",
+                source_file_type="pdf" if extension == ".pdf" else "doc",
                 selection_hash=selection_hash,
                 evaluation_task_id=evaluation_task_id,
             )

@@ -172,6 +172,7 @@ class VectorStoreService:
         top_k: int = 5,
         *,
         selection_hash: str | None = None,
+        file_ids: set[int] | None = None,
     ) -> list[dict]:
         if settings.EMBEDDING_PROVIDER == "company_api" and not settings.EMBEDDING_INDEX_ACTIVE:
             raise RuntimeError("新 Embedding 索引尚未验证并启用；禁止查询旧 BGE 索引")
@@ -187,6 +188,7 @@ class VectorStoreService:
             result = collection.query(
                 query_embeddings=[query_embedding],
                 n_results=top_k,
+                **({"where": {"file_id": {"$in": sorted(file_ids)}}} if file_ids else {}),
                 include=["documents", "metadatas", "distances"],
             )
         except Exception as exc:

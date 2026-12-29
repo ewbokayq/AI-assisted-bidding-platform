@@ -80,21 +80,21 @@
       <p class="upload-hint">
         当前上传类型：<strong>{{ wb.uploadFileType === 'tender' ? '招标文件 (tender)' : '投标文件 (bid)' }}</strong>
         <br />
-        {{ wb.uploadFileType === 'tender' ? '仅支持 Excel 文件（.xlsx、.xls）' : '投标文件继续支持系统原有格式（如 PDF、Word、Excel 等）' }}
+        {{ uploadHintForType(wb.uploadFileType) }}
       </p>
       <el-upload
         drag
         class="upload-zone"
         :auto-upload="false"
         multiple
-        :accept="wb.uploadFileType === 'tender' ? '.xlsx,.xls' : undefined"
+        :accept="uploadAcceptForType(wb.uploadFileType)"
         v-model:file-list="wb.uploadFileList"
       >
         <el-icon class="upload-icon"><UploadFilled /></el-icon>
         <div class="el-upload__text">拖拽文件到此处，或 <em>点击选择</em></div>
         <template #tip>
           <div class="el-upload__tip">
-            {{ wb.uploadFileType === 'tender' ? '仅支持 Excel 文件（.xlsx、.xls），可一次上传多个' : '可一次上传多个投标文件' }}
+            支持同时上传多份文件
           </div>
         </template>
       </el-upload>
@@ -116,6 +116,7 @@
 import { UploadFilled } from '@element-plus/icons-vue'
 import { inject, watch } from 'vue'
 
+import { uploadAcceptForType, uploadHintForType } from '../../utils/fileUploadPolicy'
 import FileListSection from './FileListSection.vue'
 
 const wb = inject('wb')

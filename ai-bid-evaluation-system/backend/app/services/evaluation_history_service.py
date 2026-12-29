@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session, defer
 
 from app.services.score_policy import public_result
 from app.workflow.lifecycle import ACTIVE as ACTIVE_HISTORY_STATUSES, TERMINAL as TERMINAL_HISTORY_STATUSES
+from app.workflow.lifecycle import evaluation_only
 from app.models.ai_score_result import AIScoreResult
 from app.models.evaluation_history_run import EvaluationHistoryRun
 from app.models.evaluation_task import EvaluationTask
@@ -53,6 +55,7 @@ class EvaluationHistoryService:
         model_selection: dict | None = None,
         steps: list[dict] | None = None,
         status: str = "queued",
+        summary: dict | None = None,
     ) -> EvaluationHistoryRun:
         """Create a history/run record as soon as the server accepts the job."""
         if not task or not task.selection_hash:
@@ -137,7 +140,7 @@ class EvaluationHistoryService:
             context_snapshot_json=json.dumps(context_snapshot, ensure_ascii=False),
             aspect_scores_json="[]",
             results_snapshot_json=None,
-            summary_json=json.dumps({}, ensure_ascii=False),
+            summary_json=json.dumps(summary or {}, ensure_ascii=False),
         )
         db.add(run)
         db.flush()
@@ -703,18 +706,20 @@ class EvaluationHistoryService:
         return run
 
     @staticmethod
-    def _summaries(db: Session):
+    def _summaries(db: Session, project_id: int):
         return db.query(EvaluationHistoryRun).options(
             defer(EvaluationHistoryRun.results_snapshot_json),
             defer(EvaluationHistoryRun.context_snapshot_json),
             defer(EvaluationHistoryRun.steps_json),
             defer(EvaluationHistoryRun.frozen_model_selection_json),
+        ).filter(
+            EvaluationHistoryRun.project_id == project_id,
+            evaluation_only(EvaluationHistoryRun.selection_hash),
         )
 
     def list_project_history(self, db: Session, project_id: int) -> list[dict]:
         rows = (
-            self._summaries(db)
-            .filter(EvaluationHistoryRun.project_id == project_id)
+            self._summaries(db, project_id)
             .order_by(EvaluationHistoryRun.finished_at.desc(), EvaluationHistoryRun.id.desc())
             .all()
         )
@@ -732,8 +737,7 @@ class EvaluationHistoryService:
         latest_per_model_config: bool = True,
     ) -> dict[str, Any]:
         rows = (
-            self._summaries(db)
-            .filter(EvaluationHistoryRun.project_id == project_id)
+            self._summaries(db, project_id)
             .order_by(
                 EvaluationHistoryRun.id.desc(),
             )
@@ -805,28 +809,18 @@ class EvaluationHistoryService:
                 ),
                 reverse=True,
             )
-            if latest_per_model_config:
-                # Business rule: same files + same model config → only the latest
-                # execution is visible. Older rows stay in DB for artifacts but are
-                # not listed and must not participate in auto-match.
-                display_rows = self._latest_rows_per_model_config(newest_first)
-            else:
-                display_rows = newest_first
-
+            latest_rows = self._latest_rows_per_model_config(newest_first)
+            latest_ids = {row.id for row in latest_rows}
+            display_rows = latest_rows if latest_per_model_config else newest_first
+            fingerprints = {
+                row.id: model_selection_service.model_config_fingerprint(self._load_json(row.model_selection_json, {}))
+                for row in newest_first
+            }
+            counts = Counter(fingerprints.values())
             file_combo_no = combo_no_by_key[key]
             runs = []
             for row in display_rows:
-                fingerprint = model_selection_service.model_config_fingerprint(
-                    self._load_json(row.model_selection_json, {})
-                )
-                same_config_count = sum(
-                    1
-                    for item in newest_first
-                    if model_selection_service.model_config_fingerprint(
-                        self._load_json(item.model_selection_json, {})
-                    )
-                    == fingerprint
-                )
+                fingerprint = fingerprints[row.id]
                 summary = self.serialize_summary(
                     row,
                     file_combo_no=file_combo_no,
@@ -834,8 +828,8 @@ class EvaluationHistoryService:
                     run_total=execution_count,
                 )
                 summary["model_fingerprint"] = fingerprint
-                summary["same_config_execution_count"] = same_config_count
-                summary["is_latest_for_model_config"] = True
+                summary["same_config_execution_count"] = counts[fingerprint]
+                summary["is_latest_for_model_config"] = row.id in latest_ids
                 # Do not expose older peers in the UI list (latest-only rule).
                 summary["same_config_runs"] = []
                 runs.append(summary)
@@ -857,7 +851,7 @@ class EvaluationHistoryService:
                     "tender_file_count": len(tender_filenames),
                     "bid_file_count": len(bid_filenames),
                     "run_count": len(runs),
-                    "model_config_count": len(runs),
+                    "model_config_count": len(counts),
                     "execution_count": execution_count,
                     "latest_finished_at": latest.finished_at.isoformat() if latest.finished_at else None,
                     "llm_labels": self._unique_llm_labels(runs),
@@ -986,8 +980,7 @@ class EvaluationHistoryService:
         # Include running / failed / completed — auto-match must bind the latest
         # execution for the files+model combo, not only old completed successes.
         rows = (
-            self._summaries(db)
-            .filter(EvaluationHistoryRun.project_id == project_id)
+            self._summaries(db, project_id)
             .order_by(EvaluationHistoryRun.id.desc())
             .all()
         )
@@ -1126,6 +1119,7 @@ class EvaluationHistoryService:
             .filter(
                 EvaluationHistoryRun.id == history_run_id,
                 EvaluationHistoryRun.project_id == project_id,
+                evaluation_only(EvaluationHistoryRun.selection_hash),
             )
             .first()
         )
@@ -1726,12 +1720,8 @@ class EvaluationHistoryService:
         run_seq = None
         run_total = None
         if db is not None:
-            peer_rows = (
-                self._summaries(db)
-                .filter(EvaluationHistoryRun.project_id == run.project_id)
-                .all()
-            )
-            for group in self.build_history_groups(peer_rows):
+            peer_rows = self._summaries(db, run.project_id).all()
+            for group in self.build_history_groups(peer_rows, latest_per_model_config=False):
                 for item in group.get("runs") or []:
                     if int(item.get("history_run_id") or 0) == int(run.id):
                         file_combo_no = item.get("file_combo_no")

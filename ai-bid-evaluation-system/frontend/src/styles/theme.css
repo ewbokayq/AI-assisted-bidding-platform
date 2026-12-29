@@ -1,0 +1,39 @@
+:root {
+  --wb-bg: #f4f7fa;
+  --wb-card: #fff;
+  --wb-primary: #255fc5;
+  --wb-primary-soft: #eaf2ff;
+  --wb-text: #172b44;
+  --wb-muted: #5e7188;
+  --wb-border: #dce5ef;
+  --wb-radius: 12px;
+  --wb-shadow: 0 3px 12px #1e406308;
+  --el-color-primary: var(--wb-primary);
+  --el-color-primary-light-3: #4277d4;
+  --el-color-primary-light-5: #7ca2e4;
+  --el-color-primary-light-7: #b0c9f4;
+  --el-color-primary-light-8: #d0e2ff;
+  --el-color-primary-light-9: var(--wb-primary-soft);
+  --el-color-primary-dark-2: #174aa3;
+  --el-text-color-primary: var(--wb-text);
+  --el-text-color-regular: #38506a;
+  --el-text-color-secondary: var(--wb-muted);
+  --el-border-color: #ccd8e6;
+  --el-border-color-light: var(--wb-border);
+  --el-border-radius-base: 7px;
+  --el-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+body { margin: 0; font-family: var(--el-font-family); color: var(--wb-text); background: var(--wb-bg); }
+button, input, textarea { font-family: inherit; }
+.el-dialog { --el-dialog-border-radius: var(--wb-radius); }
+.el-dialog__title { font-weight: 600; }
+.el-table { --el-table-header-bg-color: #f6f8fc; --el-table-header-text-color: #4f647c; }
+.project-panel {
+  overflow: hidden;
+  background: var(--wb-card);
+  border: 1px solid var(--wb-border);
+  box-shadow: var(--wb-shadow);
+  border-radius: var(--wb-radius);
+}
+.project-toolbar { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between; padding: 18px 20px; }
+.project-toolbar h2 { font-size: 17px; margin: 0; }

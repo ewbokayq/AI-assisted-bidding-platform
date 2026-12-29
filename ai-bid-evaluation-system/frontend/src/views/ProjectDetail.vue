@@ -20,6 +20,9 @@
           <el-tab-pane label="评分结果预览" name="results">
             <WorkbenchTabResults />
           </el-tab-pane>
+          <el-tab-pane label="AI 对标" name="compare" lazy>
+            <WorkbenchComparison />
+          </el-tab-pane>
           <el-tab-pane label="评标报告" name="report">
             <WorkbenchTabReport />
           </el-tab-pane>
@@ -35,6 +38,7 @@
 import { nextTick, onMounted, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import WorkbenchComparison from '../components/workbench/WorkbenchComparison.vue'
 import WorkbenchDialogs from '../components/workbench/WorkbenchDialogs.vue'
 import WorkbenchTabEvaluation from '../components/workbench/WorkbenchTabEvaluation.vue'
 import WorkbenchTabInfo from '../components/workbench/WorkbenchTabInfo.vue'
