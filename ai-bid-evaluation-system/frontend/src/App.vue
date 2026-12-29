@@ -12,18 +12,14 @@
         </svg>
         AI 辅助评标系统
       </router-link>
-      <el-menu
-        :key="activeMenu"
-        mode="horizontal"
-        :ellipsis="false"
-        :default-active="activeMenu"
-        class="nav-menu"
-        @select="onNavSelect"
-      >
-        <el-menu-item index="home"><el-icon><House /></el-icon>首页</el-menu-item>
-        <el-menu-item index="project-management"><el-icon><Folder /></el-icon>项目管理</el-menu-item>
-        <el-menu-item index="project-workbench"><el-icon><Monitor /></el-icon>项目工作台</el-menu-item>
-      </el-menu>
+      <nav class="nav-menu" aria-label="主导航">
+        <router-link :to="{ name: 'home' }" :class="{ active: route.name === 'home' }">
+          <el-icon><House /></el-icon>首页
+        </router-link>
+        <router-link :to="{ name: 'projects', query: { type: projectType } }" :class="{ active: route.name !== 'home' }">
+          <el-icon><Folder /></el-icon>项目管理
+        </router-link>
+      </nav>
       <span v-if="isProjectWorkbench" class="project-code">XM{{ String(route.params.id).padStart(7, '0') }}</span>
     </el-header>
 
@@ -34,22 +30,18 @@
 </template>
 
 <script setup>
-import { ElMessage } from 'element-plus'
-import { Folder, House, Monitor } from '@element-plus/icons-vue'
+import { Folder, House } from '@element-plus/icons-vue'
 import { computed } from 'vue'
+import { useRoute } from 'vue-router'
 import './styles/theme.css'
-import { useRoute, useRouter } from 'vue-router'
-
-import {
-  buildProjectWorkbenchLocation,
-  readLastProjectId,
-  resolveNavActiveKey
-} from './utils/workbenchNavigation'
 
 const route = useRoute()
-const router = useRouter()
-
-const activeMenu = computed(() => resolveNavActiveKey(route))
+const projectType = computed(() => {
+  const comparison = route.name === 'projects'
+    ? route.query.type === 'comparison'
+    : ['compare', 'comparison-results'].includes(route.query.tab)
+  return comparison ? 'comparison' : 'evaluation'
+})
 
 const isStandalonePreview = computed(
   () => route.name === 'file-preview' || route.meta?.standalonePreview === true
@@ -69,46 +61,6 @@ const viewKey = computed(() => {
   }
   return String(route.name || route.path)
 })
-
-const goHome = () => {
-  router.push({ name: 'home' })
-}
-
-const goProjectManagement = () => {
-  router.push({ name: 'projects' })
-}
-
-const goProjectWorkbench = () => {
-  const fromRoute =
-    route.name === 'project-detail' || route.name === 'file-upload'
-      ? String(route.params.id || '').trim()
-      : ''
-  const projectId = fromRoute || readLastProjectId()
-  if (!projectId) {
-    ElMessage.warning('请先在「项目管理」中选择一个项目')
-    router.push({ name: 'projects' })
-    return
-  }
-  if (route.name === 'project-detail' && String(route.params.id) === String(projectId)) {
-    return
-  }
-  const tab = route.name === 'project-detail' ? route.query.tab : 'info'
-  router.push(buildProjectWorkbenchLocation(projectId, tab))
-}
-
-const onNavSelect = (index) => {
-  if (index === 'home') {
-    goHome()
-    return
-  }
-  if (index === 'project-management') {
-    goProjectManagement()
-    return
-  }
-  if (index === 'project-workbench') {
-    goProjectWorkbench()
-  }
-}
 </script>
 
 <style scoped>
@@ -132,15 +84,21 @@ const onNavSelect = (index) => {
   text-decoration: none;
   white-space: nowrap;
 }
-.nav-menu {
-  flex: 1;
-  border-bottom: none;
-  --el-menu-horizontal-height: 64px;
-  --el-menu-text-color: var(--wb-muted);
-  --el-menu-hover-bg-color: #f6f9fd;
+.nav-menu { flex: 1; display: flex; gap: 10px; }
+.nav-menu a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 62px;
+  padding: 0 16px;
+  border-bottom: 3px solid transparent;
+  color: var(--wb-muted);
+  text-decoration: none;
+  font-size: 15px;
 }
-.nav-menu :deep(.el-menu-item) { font-size: 15px; padding: 0 18px; }
-.nav-menu :deep(.el-menu-item.is-active) { font-weight: 600; }
+.nav-menu a:hover { color: var(--wb-primary); background: #f6f9fd; }
+.nav-menu a.active { color: var(--wb-primary); border-color: currentColor; font-weight: 600; }
 .project-code { font-size: 13px; color: var(--wb-muted); letter-spacing: .05em; }
 .app-main { width: min(100%, 1320px); margin: 0 auto; padding: clamp(14px, 2.4vw, 32px); }
 .app-main.app-main--full { width: 100%; padding: 0; }
@@ -148,8 +106,7 @@ const onNavSelect = (index) => {
   .app-header { flex-wrap: wrap; gap: 0; justify-content: space-between; padding: 12px 14px 0; }
   .brand { font-size: 17px; }
   .brand svg { width: 28px; height: 28px; }
-  .nav-menu { order: 1; flex: 0 0 100%; margin-top: 6px; --el-menu-horizontal-height: 42px; }
-  .nav-menu :deep(.el-menu-item) { padding: 0; font-size: 14px; flex: 1; }
-  .nav-menu :deep(.el-icon) { display: none; }
+  .nav-menu { order: 1; flex: 0 0 100%; margin-top: 6px; }
+  .nav-menu a { flex: 1; height: 42px; padding: 0; font-size: 14px; }
 }
 </style>

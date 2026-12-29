@@ -5,7 +5,7 @@ const FileUpload = () => import('../views/FileUpload.vue')
 const Home = () => import('../views/Home.vue')
 const ProjectDetail = () => import('../views/ProjectDetail.vue')
 const ProjectList = () => import('../views/ProjectList.vue')
-import { normalizeWorkbenchTab } from '../utils/workbenchNavigation'
+import { normalizeWorkbenchTab, projectLocation } from '../utils/workbenchNavigation'
 
 const routes = [
   {
@@ -25,12 +25,21 @@ const routes = [
     name: 'project-detail',
     component: ProjectDetail,
     props: true,
-    meta: { navKey: 'project-workbench', title: '评标项目' }
+    meta: { navKey: 'project-workbench', title: '项目详情' }
   },
   {
     path: '/projects/:id/upload/:fileType',
     name: 'file-upload',
     component: FileUpload,
+    async beforeEnter(to) {
+      try {
+        const { getProject } = await import('../api/projects')
+        const { data } = await getProject(to.params.id)
+        return data.project_type === 'comparison' ? projectLocation(data) : true
+      } catch {
+        return { name: 'projects' }
+      }
+    },
     props: true,
     meta: { navKey: 'project-workbench', title: '文件上传' }
   },

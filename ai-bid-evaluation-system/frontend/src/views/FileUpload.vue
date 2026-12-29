@@ -4,7 +4,7 @@
       <div>
         <el-button link @click="goWorkbench">返回项目详情</el-button>
         <h2>{{ title }}</h2>
-        <p>上传后可用于评标或对标分析。</p>
+        <p>文件仅用于当前 AI 评标项目。</p>
       </div>
     </div>
 

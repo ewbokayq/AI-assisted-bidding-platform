@@ -1,10 +1,9 @@
 <template>
   <section class="overview">
     <header class="intro">
-      <h1>评审工作台</h1>
-      <p>按招标规则逐项评审，对照我方与中标方的原文，查看差距与改进建议。</p>
-      <el-button size="large" :icon="Plus" @click="creating = true">新建项目</el-button>
-      <el-button size="large" class="browse" @click="router.push({ name: 'projects' })">
+      <h1>项目总览</h1>
+      <p>进入最近创建的项目，或前往项目管理开展 AI 评标和 AI 对标。</p>
+      <el-button size="large" @click="router.push({ name: 'projects' })">
         项目管理 <el-icon class="el-icon--right"><ArrowRight /></el-icon>
       </el-button>
       <svg aria-hidden="true" viewBox="0 0 410 210" fill="none" class="documents">
@@ -39,44 +38,34 @@
   <section class="project-panel">
     <header class="project-toolbar">
       <h2>最新项目</h2>
-      <el-button link type="primary" :icon="ArrowRight" @click="router.push({ name: 'projects' })">查看全部</el-button>
     </header>
-    <ProjectTable compact :projects="projects" :loading="loading" :empty-text="failed ? '暂时无法加载项目' : '新建项目后即可上传招标文件和投标文件'">
+    <ProjectTable compact :projects="projects" :loading="loading"
+      :empty-text="failed ? '暂时无法加载项目' : '暂无项目，请前往项目管理创建'">
       <template #empty>
         <el-button v-if="failed" @click="loadProjects">重新加载</el-button>
-        <el-button v-else type="primary" @click="creating = true">新建项目</el-button>
       </template>
     </ProjectTable>
   </section>
-
-  <ProjectCreateDialog v-model="creating" @created="openProject" />
 </template>
 
 <script setup>
-import { ArrowRight, Clock, Document, Files, Finished, Plus } from '@element-plus/icons-vue'
+import { ArrowRight, Document, Files, Finished, Switch } from '@element-plus/icons-vue'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getProjects, getProjectStats } from '../api/projects'
-import ProjectCreateDialog from '../components/ProjectCreateDialog.vue'
 import ProjectTable from '../components/ProjectTable.vue'
-import { buildProjectWorkbenchLocation } from '../utils/workbenchNavigation'
 
 const router = useRouter()
-const creating = ref(false)
 const stats = ref({})
 const projects = ref([])
 const loading = ref(true)
 const failed = ref(false)
 const metrics = [
-  ['project_count', '评标项目', Files],
-  ['uploaded_files_count', '已上传文件', Document],
-  ['completed_evaluations', '已完成评标', Finished],
-  ['pending_tasks', '待处理任务', Clock]
+  ['project_count', '项目总数', Files],
+  ['evaluation_projects', 'AI 评标项目', Finished],
+  ['comparison_projects', 'AI 对标项目', Switch],
+  ['uploaded_files_count', '已上传文件', Document]
 ]
-
-function openProject(id) {
-  router.push(id ? buildProjectWorkbenchLocation(id) : { name: 'projects' })
-}
 
 async function loadProjects() {
   loading.value = true
@@ -102,17 +91,15 @@ onMounted(async () => {
 
 <style scoped>
 .overview { margin-bottom: 24px; box-shadow: var(--wb-shadow); border-radius: var(--wb-radius); overflow: hidden; }
-.intro { position: relative; padding: 32px 36px; background: linear-gradient(108deg, #122b51, #214f9a 64%, #0d6c83); color: white; }
+.intro { position: relative; padding: 26px 34px; background: linear-gradient(108deg, #122b51, #214f9a 64%, #0d6c83); color: white; }
 .intro::before {
   content: ''; position: absolute; inset: 0; pointer-events: none;
   background-image: linear-gradient(#ffffff12 1px, transparent 1px), linear-gradient(to right, #ffffff12 1px, transparent 1px);
   background-size: 32px 32px; mask-image: linear-gradient(90deg, transparent 40%, black);
 }
 .intro h1 { margin: 0; font-size: 30px; letter-spacing: 1px; }
-.intro p { max-width: 58%; font-size: 15px; color: #dbeaff; line-height: 1.75; margin: 8px 0 22px; }
+.intro p { max-width: 58%; font-size: 15px; color: #dbeaff; line-height: 1.75; margin: 8px 0 18px; }
 .intro .el-button { font-weight: 600; color: #163e85; border-color: transparent; }
-.intro .browse { color: white; background: transparent; border-color: #ffffff70; }
-.intro .browse:hover { background: #ffffff1c; }
 .documents { position: absolute; top: 4%; right: 4%; width: 34%; height: 92%; }
 .metrics { margin: 0; background: white; display: grid; grid-template-columns: repeat(4, 1fr); padding: 22px 0; }
 .metrics div { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 16px; padding-left: 12%; }
@@ -132,7 +119,7 @@ onMounted(async () => {
   .intro { padding: 22px 18px; }
   .intro h1 { font-size: 24px; }
   .intro p { max-width: none; font-size: 14px; }
-  .intro .el-button { padding: 0 12px; }
+  .intro .el-button { padding: 0 14px; }
   .documents { display: none; }
 }
 </style>

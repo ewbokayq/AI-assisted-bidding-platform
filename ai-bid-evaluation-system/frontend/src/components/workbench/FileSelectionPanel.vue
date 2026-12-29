@@ -3,9 +3,13 @@
     <div class="picker-block">
       <div class="picker-head">
         <span class="picker-title">{{ tenderTitle }}</span>
-        <span class="picker-count">已选择招标文件：{{ selectedTenderFileIds.length }} 个</span>
+        <span class="picker-count">已选 {{ selectedTenderFileIds.length }} / {{ tenderFiles.length }}</span>
       </div>
-      <el-empty v-if="!tenderFiles.length" :description="tenderEmptyText" :image-size="48" />
+      <label v-if="!tenderFiles.length" class="choose-file" :class="{ disabled: uploading }">
+        <el-icon :size="18"><Upload /></el-icon>上传招标文件
+        <input type="file" multiple aria-label="上传招标文件" :accept="uploadAcceptForType('tender')"
+               :disabled="uploading" @change="pick('tender', $event.target)" />
+      </label>
       <div v-else class="picker-grid">
         <div
           v-for="file in tenderFiles"
@@ -41,9 +45,13 @@
     <div class="picker-block">
       <div class="picker-head">
         <span class="picker-title">{{ bidTitle }}</span>
-        <span class="picker-count">已选择投标文件：{{ selectedBidFileIds.length }} 个</span>
+        <span class="picker-count">已选 {{ selectedBidFileIds.length }} / {{ bidFiles.length }}</span>
       </div>
-      <el-empty v-if="!bidFiles.length" :description="bidEmptyText" :image-size="48" />
+      <label v-if="!bidFiles.length" class="choose-file" :class="{ disabled: uploading }">
+        <el-icon :size="18"><Upload /></el-icon>上传投标文件
+        <input type="file" multiple aria-label="上传投标文件" :accept="uploadAcceptForType('bid')"
+               :disabled="uploading" @change="pick('bid', $event.target)" />
+      </label>
       <div v-else class="picker-grid">
         <div
           v-for="file in bidFiles"
@@ -79,6 +87,9 @@
 </template>
 
 <script setup>
+import { Upload } from '@element-plus/icons-vue'
+import { uploadAcceptForType } from '../../utils/fileUploadPolicy'
+
 const props = defineProps({
   tenderFiles: { type: Array, default: () => [] },
   bidFiles: { type: Array, default: () => [] },
@@ -86,14 +97,19 @@ const props = defineProps({
   selectedBidFileIds: { type: Array, default: () => [] },
   tenderTitle: { type: String, default: '选择招标文件' },
   bidTitle: { type: String, default: '选择投标文件' },
-  tenderEmptyText: { type: String, default: '暂无招标文件，请先在项目信息页上传' },
-  bidEmptyText: { type: String, default: '暂无投标文件，请先在项目信息页上传' },
+  uploading: Boolean,
   formatSize: { type: Function, required: true },
   parseStatusType: { type: Function, required: true },
   parseStatusText: { type: Function, required: true }
 })
 
-const emit = defineEmits(['update:selected-tender-file-ids', 'update:selected-bid-file-ids'])
+const emit = defineEmits(['update:selected-tender-file-ids', 'update:selected-bid-file-ids', 'upload'])
+
+function pick(type, input) {
+  const batch = Array.from(input.files, raw => ({ raw, name: raw.name }))
+  input.value = ''
+  if (batch.length) emit('upload', type, batch)
+}
 
 function isTenderSelected(fileId) {
   return props.selectedTenderFileIds.includes(fileId)
@@ -120,12 +136,24 @@ function toggleBid(fileId) {
 
 <style scoped>
 .eval-file-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
 }
-
+@media (max-width: 760px) {
+  .eval-file-picker { grid-template-columns: minmax(0, 1fr); }
+}
+.choose-file {
+  position: relative; display: flex; align-items: center; justify-content: center;
+  gap: 8px; height: 76px; font-size: 14px; font-weight: 500;
+  background: #f7faff; color: var(--wb-primary); border: 1px dashed #a8c2e8;
+  border-radius: 8px;
+}
+.choose-file:focus-within, .choose-file:hover { border-color: var(--wb-primary); background: var(--wb-primary-soft); }
+.choose-file input { cursor: pointer; opacity: 0; position: absolute; inset: 0; width: 100%; height: 100%; }
+.choose-file.disabled { opacity: .6; }
 .picker-block {
+  min-width: 0;
   padding-bottom: 4px;
 }
 
@@ -151,7 +179,7 @@ function toggleBid(fileId) {
 
 .picker-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
   gap: 12px;
 }
 
@@ -160,9 +188,9 @@ function toggleBid(fileId) {
   display: flex;
   gap: 10px;
   padding: 14px 14px 14px 12px;
-  border-radius: 12px;
+  border-radius: 8px;
   border: 1px solid rgba(0, 0, 0, 0.08);
-  background: #f5f5f7;
+  background: #f7faff;
   cursor: pointer;
   transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
 }

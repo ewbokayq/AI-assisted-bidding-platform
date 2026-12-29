@@ -27,39 +27,41 @@
       class="model-alert"
     />
 
-    <div v-for="category in categories" :key="category.key" class="model-category">
-      <div class="category-title">{{ category.label }}</div>
-      <div class="model-list">
-        <label
-          v-for="model in category.models"
-          :key="model.id"
-          class="model-row"
-          :class="{
-            'is-selected': isSelected(category.key, model.id),
-            'is-disabled': !canSelect(model),
-            'is-unhealthy': isUnhealthy(model)
-          }"
-        >
-          <input
-            class="model-checkbox"
-            type="checkbox"
-            :checked="isSelected(category.key, model.id)"
-            :disabled="!canSelect(model) || locked"
-            @change.prevent="handleToggle(category.key, model)"
-          />
-          <span class="model-name" :class="{ 'text-danger': isUnhealthy(model) }">
-            {{ normalizeModelDisplayName(model.display_name) }}
-          </span>
-          <span class="model-status" :class="statusClass(model)">
-            {{ statusText(model) }}
-            <template v-if="model.is_default_candidate && isSelected(category.key, model.id) && !manualOverrides[category.key]">
-              ｜默认
-            </template>
-          </span>
-          <span v-if="isUnhealthy(model) && model.health_reason" class="model-reason text-danger">
-            {{ model.health_reason }}
-          </span>
-        </label>
+    <div class="categories">
+      <div v-for="category in categories" :key="category.key" class="model-category">
+        <div class="category-title">{{ category.label }}</div>
+        <div class="model-list">
+          <label
+            v-for="model in category.models"
+            :key="model.id"
+            class="model-row"
+            :class="{
+              'is-selected': isSelected(category.key, model.id),
+              'is-disabled': !canSelect(model),
+              'is-unhealthy': isUnhealthy(model)
+            }"
+          >
+            <input
+              class="model-checkbox"
+              type="checkbox"
+              :checked="isSelected(category.key, model.id)"
+              :disabled="!canSelect(model) || locked"
+              @change.prevent="handleToggle(category.key, model)"
+            />
+            <span class="model-name" :class="{ 'text-danger': isUnhealthy(model) }">
+              {{ normalizeModelDisplayName(model.display_name) }}
+            </span>
+            <span class="model-status" :class="statusClass(model)">
+              {{ statusText(model) }}
+              <template v-if="model.is_default_candidate && isSelected(category.key, model.id) && !manualOverrides[category.key]">
+                ｜默认
+              </template>
+            </span>
+            <span v-if="isUnhealthy(model) && model.health_reason" class="model-reason text-danger">
+              {{ model.health_reason }}
+            </span>
+          </label>
+        </div>
       </div>
     </div>
   </el-card>
@@ -326,6 +328,7 @@ defineExpose({
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
 }
 
 .header-actions {
@@ -338,8 +341,10 @@ defineExpose({
   margin-bottom: 12px;
 }
 
-.model-category + .model-category {
-  margin-top: 18px;
+.categories {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
+  gap: 16px;
 }
 
 .category-title {
@@ -357,10 +362,11 @@ defineExpose({
 
 .model-row {
   display: grid;
-  grid-template-columns: 20px minmax(160px, 1.2fr) minmax(120px, 0.8fr) minmax(120px, 1fr);
+  grid-template-columns: 18px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 8px;
+  overflow-wrap: anywhere;
   border-radius: 8px;
   border: 1px solid transparent;
   cursor: pointer;
@@ -383,7 +389,8 @@ defineExpose({
 .model-checkbox {
   width: 16px;
   height: 16px;
-  accent-color: #0071e3;
+  margin: 0;
+  accent-color: var(--wb-primary);
 }
 
 .model-name {
@@ -396,6 +403,7 @@ defineExpose({
 }
 
 .model-reason {
+  grid-column: 2 / -1;
   font-size: 12px;
 }
 
@@ -414,7 +422,7 @@ defineExpose({
 
 @media (max-width: 768px) {
   .model-row {
-    grid-template-columns: 20px 1fr;
+    grid-template-columns: 20px minmax(0, 1fr);
     grid-auto-rows: auto;
   }
 

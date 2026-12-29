@@ -38,6 +38,7 @@ from app.services.report_export_service import report_export_service
 from app.services.evidence_rerank_service import evidence_rerank_service
 from app.services.llm_client import llm_client
 from app.services.model_health_service import model_health_service
+from app.services.project_scope import project_type
 from app.services.model_registry import CATEGORY_LLM, get_model
 from app.services.model_runtime import (
     resolve_llm_model_id_from_selection,
@@ -1236,6 +1237,8 @@ class EvaluationWorkflowService:
             if not project:
                 raise ValueError("项目不存在")
 
+            if project_type(project) != "evaluation":
+                raise ValueError("对标项目不能启动 AI 评标")
             resolved_tender = list(tender_file_ids or [])
             resolved_bid = list(bid_file_ids or [])
             if tender_file_id is not None:

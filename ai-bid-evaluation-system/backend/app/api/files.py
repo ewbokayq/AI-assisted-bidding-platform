@@ -14,6 +14,9 @@ from app.services.attachment_pdf_service import attachment_pdf_service, PreviewE
 from app.services.attachment_excel_html_service import attachment_excel_html_service
 from app.services.file_preview_service import file_preview_service
 from app.services.file_service import file_service
+from app.services.project_scope import (
+    ComparisonRole, ProjectType, comparison_role as stored_role, project_type as stored_type,
+)
 from app.services.tender_aspect_policy import validate_tender_upload_filename
 from app.utils.response import error_response, success_response
 
@@ -134,11 +137,19 @@ def pdf_preview(file_id: int, project_id: int = Query(...), db: Session = Depend
                         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
+def _file_out(item):
+    data = UploadedFileOut.model_validate(item).model_dump(mode="json")
+    data["comparison_role"] = stored_role(item.saved_filename)
+    return data
+
+
 @router.post("/upload")
 async def upload_file(
     project_id: int = Form(...),
     file_type: str = Form(...),
     file: UploadFile = File(...),
+    project_type: ProjectType = Form("evaluation"),
+    comparison_role: ComparisonRole | None = Form(None),
     db: Session = Depends(get_db),
 ):
     if file_type not in ALLOWED_FILE_TYPES:
@@ -148,13 +159,22 @@ async def upload_file(
     if not project:
         return error_response("项目不存在", code=404, status_code=404)
 
+    if stored_type(project) != project_type:
+        return error_response("项目类型不符，请从对应工作区上传文件", code=400, status_code=400)
+    if project_type == "comparison":
+        roles = ("tender",) if file_type == "tender" else ("ours", "winner")
+        if comparison_role not in roles:
+            return error_response("请选择正确的对标文件分组", code=400, status_code=400)
+    elif comparison_role is not None:
+        return error_response("评标项目不能接收对标文件", code=400, status_code=400)
+
     if file_type == "tender":
         try:
             validate_tender_upload_filename(file.filename)
         except ValueError as exc:
             return error_response(str(exc), code=400, status_code=400)
 
-    saved_file = await file_service.save_upload_file(project_id=project_id, file=file)
+    saved_file = await file_service.save_upload_file(project_id=project_id, file=file, role=comparison_role)
     uploaded_file = UploadedFile(
         project_id=project_id,
         file_type=file_type,
@@ -169,22 +189,24 @@ async def upload_file(
         raise
     db.refresh(uploaded_file)
 
-    return success_response(UploadedFileOut.model_validate(uploaded_file).model_dump(mode="json"))
+    return success_response(_file_out(uploaded_file))
 
 
 @router.get("/project/{project_id}")
-def list_project_files(project_id: int, db: Session = Depends(get_db)):
+def list_project_files(project_id: int, db: Session = Depends(get_db), project_type: ProjectType = "evaluation"):
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         return error_response("项目不存在", code=404, status_code=404)
 
+    if stored_type(project) != project_type:
+        return error_response("不能跨工作区读取文件列表", code=400, status_code=400)
     files = (
         db.query(UploadedFile)
         .filter(UploadedFile.project_id == project_id)
         .order_by(UploadedFile.upload_time.desc())
         .all()
     )
-    data = [UploadedFileOut.model_validate(item).model_dump(mode="json") for item in files]
+    data = [_file_out(item) for item in files]
     return success_response(data)
 
 
@@ -260,13 +282,21 @@ def preview_file(file_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/{file_id}")
-def delete_file(file_id: int, db: Session = Depends(get_db)):
+def delete_file(file_id: int, db: Session = Depends(get_db), project_id: int | None = None,
+                project_type: ProjectType = "evaluation"):
+    query = db.query(Project).join(UploadedFile).filter(UploadedFile.id == file_id)
+    if project_id is not None:
+        query = query.filter(Project.id == project_id)
+    project = query.with_for_update().first()
+    if not project or stored_type(project) != project_type or (project_type == "comparison" and not project_id):
+        return error_response("当前项目中没有该文件", code=404, status_code=404)
     try:
         result = file_delete_service.delete_uploaded_file(db, file_id)
     except FileInUse as exc:
-        return error_response(str(exc), code=409, status_code=409)
+        message = str(exc).replace("评标", "对标") if project_type == "comparison" else str(exc)
+        return error_response(message, code=409, status_code=409)
     except ValueError as exc:
         message = str(exc)
         status_code = 404 if message == "文件不存在" else 500
         return error_response(message, code=status_code, status_code=status_code)
-    return success_response(result, message="文件已删除，相关评标数据已同步清理")
+    return success_response(result, message="文件已删除，相关数据已同步清理")

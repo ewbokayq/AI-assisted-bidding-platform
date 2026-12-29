@@ -1,40 +1,13 @@
 <template>
   <div class="tab-info">
-    <el-card v-loading="wb.projectLoading" shadow="never" class="workbench-card">
-      <template #header>项目基本信息</template>
-      <el-row :gutter="24">
-        <el-col :xs="24" :sm="12" :md="6">
-          <div class="info-item">
-            <span class="info-label">项目名称</span>
-            <span class="info-value">{{ wb.project?.project_name || '-' }}</span>
-          </div>
-        </el-col>
-        <el-col :xs="24" :sm="12" :md="6">
-          <div class="info-item">
-            <span class="info-label">项目编号</span>
-            <span class="info-value">{{ wb.projectCode }}</span>
-          </div>
-        </el-col>
-        <el-col :xs="24" :sm="12" :md="6">
-          <div class="info-item">
-            <span class="info-label">创建时间</span>
-            <span class="info-value">{{ wb.project?.create_time || '-' }}</span>
-          </div>
-        </el-col>
-        <el-col :xs="24" :sm="12" :md="6">
-          <div class="info-item">
-            <span class="info-label">状态</span>
-            <el-tag :type="wb.projectStatusType" effect="light">{{ wb.projectStatusText }}</el-tag>
-          </div>
-        </el-col>
-      </el-row>
-    </el-card>
-
     <el-card shadow="never" class="workbench-card">
       <template #header>
         <div class="card-header-row">
-          <span>文件管理</span>
-          <el-button link type="primary" @click="wb.fetchFiles">刷新</el-button>
+          <span>评标文件</span>
+          <div>
+            <el-button link type="primary" @click="wb.fetchFiles">刷新</el-button>
+            <el-button type="primary" size="small" @click="wb.activeTab = 'evaluation'">去评标</el-button>
+          </div>
         </div>
       </template>
       <div class="file-management-stack">
@@ -63,6 +36,7 @@
         <button
           type="button"
           class="type-btn"
+          :disabled="wb.uploading"
           :class="{ active: wb.uploadFileType === 'tender' }"
           @click="wb.uploadFileType = 'tender'"
         >
@@ -71,6 +45,7 @@
         <button
           type="button"
           class="type-btn"
+          :disabled="wb.uploading"
           :class="{ active: wb.uploadFileType === 'bid' }"
           @click="wb.uploadFileType = 'bid'"
         >
@@ -78,13 +53,14 @@
         </button>
       </div>
       <p class="upload-hint">
-        当前上传类型：<strong>{{ wb.uploadFileType === 'tender' ? '招标文件 (tender)' : '投标文件 (bid)' }}</strong>
+        当前上传类型：<strong>{{ wb.uploadFileType === 'tender' ? '招标文件' : '投标文件' }}</strong>
         <br />
         {{ uploadHintForType(wb.uploadFileType) }}
       </p>
       <el-upload
         drag
         class="upload-zone"
+        :disabled="wb.uploading"
         :auto-upload="false"
         multiple
         :accept="uploadAcceptForType(wb.uploadFileType)"
@@ -130,23 +106,6 @@ watch(
 </script>
 
 <style scoped>
-.info-item {
-  padding: 8px 0 16px;
-}
-
-.info-label {
-  display: block;
-  font-size: 12px;
-  color: #6e6e73;
-  margin-bottom: 6px;
-}
-
-.info-value {
-  font-size: 15px;
-  font-weight: 500;
-  color: #1d1d1f;
-}
-
 .card-header-row {
   display: flex;
   align-items: center;

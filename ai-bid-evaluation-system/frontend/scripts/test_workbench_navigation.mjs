@@ -12,6 +12,8 @@ import {
   buildProjectWorkbenchLocation,
   clearLastProjectId,
   normalizeWorkbenchTab,
+  projectLocation,
+  projectTab,
   readLastProjectId,
   rememberLastProjectId,
   resolveNavActiveKey
@@ -22,6 +24,20 @@ function testNormalizeTab() {
   assert.equal(normalizeWorkbenchTab('evaluation'), 'evaluation')
   assert.equal(normalizeWorkbenchTab('results'), 'results')
   assert.equal(normalizeWorkbenchTab('compare'), 'compare')
+  assert.equal(normalizeWorkbenchTab('comparison-results'), 'comparison-results')
+  const evaluation = { id: 11, project_type: 'evaluation' }
+  const comparison = { id: 12, project_type: 'comparison' }
+  assert.deepEqual(projectLocation(evaluation), buildProjectWorkbenchLocation(11, 'evaluation'))
+  assert.deepEqual(projectLocation(comparison), buildProjectWorkbenchLocation(12, 'compare'))
+  assert.equal(projectTab(evaluation, 'compare'), 'evaluation')
+  assert.equal(projectTab(evaluation, 'comparison-results'), 'evaluation')
+  assert.equal(projectTab(comparison, 'info'), 'compare')
+  assert.equal(projectTab(comparison, 'report'), 'compare')
+  assert.equal(projectTab(comparison, 'comparison-results'), 'comparison-results')
+  const old = { ...evaluation, has_comparison_history: true }
+  assert.equal(projectLocation(old).query.tab, 'evaluation')
+  assert.equal(projectLocation({ ...old, legacy_comparison: true }).query.tab, 'comparison-results')
+  assert.equal(projectTab(old, 'compare'), 'comparison-results')
   assert.equal(normalizeWorkbenchTab('report'), 'report')
   assert.equal(normalizeWorkbenchTab('tools'), DEFAULT_WORKBENCH_TAB)
   assert.equal(normalizeWorkbenchTab('nope'), DEFAULT_WORKBENCH_TAB)

@@ -1,6 +1,6 @@
 /** Project workbench tab + top-nav helpers. URL query `tab` is the source of truth. */
 
-export const WORKBENCH_TABS = Object.freeze(['info', 'evaluation', 'results', 'compare', 'report'])
+export const WORKBENCH_TABS = Object.freeze(['info', 'evaluation', 'results', 'compare', 'comparison-results', 'report'])
 export const DEFAULT_WORKBENCH_TAB = 'info'
 export const REMOVED_WORKBENCH_TABS = Object.freeze(['tools', 'auxiliary', 'assist', 'function'])
 
@@ -25,6 +25,23 @@ export function buildProjectWorkbenchLocation(projectId, tab = DEFAULT_WORKBENCH
     params: { id },
     query
   }
+}
+
+export function projectLocation(project) {
+  const tab = project.legacy_comparison ? 'comparison-results'
+    : project.project_type === 'comparison' ? 'compare' : 'evaluation'
+  return buildProjectWorkbenchLocation(project.id, tab)
+}
+
+// A bookmark can request a view, but only the server's project type can enable it.
+export function projectTab(project, requested) {
+  if (project.project_type === 'comparison') {
+    return requested === 'comparison-results' ? requested : 'compare'
+  }
+  if (requested === 'compare' || requested === 'comparison-results') {
+    return project.has_comparison_history ? 'comparison-results' : 'evaluation'
+  }
+  return normalizeWorkbenchTab(requested)
 }
 
 export function readHistoryRunIdFromQuery(query) {

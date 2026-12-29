@@ -18,6 +18,7 @@ from app.api import comparisons as api
 from app.core.config import settings
 from app.core.database import Base
 from app.models import Project, UploadedFile
+from app.services.project_scope import encode_remark
 from app.services import comparison_service as service, evaluation_worker_pool as pool
 from app.services import evaluation_workflow_service as wf
 from app.services.comparison_review import _verified, Citation, summarize
@@ -45,10 +46,11 @@ class ComparisonTests(unittest.TestCase):
             self.enterContext(patch.object(module, "SessionLocal", session))
         self.enterContext(patch.object(wf.model_health_service, "get_all",
                                        return_value={"qwen3.5-27b": {"status": "healthy"}}))
-        db.add_all([Project(id=i, project_name="demo", tender_unit="demo") for i in (1, 2)])
+        db.add_all([Project(id=i, project_name="demo", tender_unit="demo", remark=encode_remark("comparison")) for i in (1, 2)])
         db.flush()
         for fid, text in enumerate(["", "我方承诺两小时响应", "中标方承诺一小时响应", "另一项目"], 1):
-            path = root / f"file{fid}.docx"
+            role = ["tender", "ours", "winner", "winner"][fid - 1]
+            path = root / f"{role}-file{fid}.docx"
             doc = Document()
             if fid == 1:
                 table = doc.add_table(rows=0, cols=4)
@@ -73,7 +75,8 @@ class ComparisonTests(unittest.TestCase):
                 self.submit(winner=invalid)
         rid = self.submit()
         self.assertEqual(self.submit(), rid)
-        self.assertNotEqual(self.submit(3, 2), rid)
+        with self.assertRaises(HTTPException):
+            self.submit(3, 2)
         self.assertFalse(service.history.list_project_history(self.db, 1))
         self.assertFalse(service.history.match_file_combo(self.db, 1, [1], [2, 3])["matched"])
         self.assertIsNone(service.history.get_run(self.db, 1, rid))

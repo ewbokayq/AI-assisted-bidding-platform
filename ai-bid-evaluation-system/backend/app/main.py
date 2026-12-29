@@ -6,7 +6,7 @@ from app.utils.secret_redaction import install_secret_log_redaction, redact_sens
 
 install_secret_log_redaction()
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import app.models  # noqa: F401
 from app.api import chunks, evaluation, evidence, files, llm, outline, parse, projects, reports, score_items, structured_score_rules, tables, vector
 from app.api import comparisons
+from app.api.evaluation_scope import require_evaluation_scope
 from app.api.ai_scoring import router as ai_scoring_router
 from app.api.evaluation_history import router as evaluation_history_router
 from app.api.models import router as models_router
@@ -117,22 +118,13 @@ app.include_router(projects.router)
 app.include_router(comparisons.router)
 app.include_router(files.router)
 app.include_router(llm.router)
-app.include_router(parse.router)
-app.include_router(tables.router)
-app.include_router(chunks.router)
-app.include_router(score_items.router)
-app.include_router(structured_score_rules.router)
-app.include_router(score_rule_nodes_router)
-app.include_router(evidence.router)
-app.include_router(vector.router)
-app.include_router(reranker_router)
-app.include_router(ai_scoring_router)
-app.include_router(reports.router)
-app.include_router(evaluation.router)
-app.include_router(evaluation_history_router)
-app.include_router(models_router)
-app.include_router(outline.router)
-app.include_router(review_workbench_router)
+for router in (
+    parse.router, tables.router, chunks.router, score_items.router, structured_score_rules.router,
+    score_rule_nodes_router, evidence.router, vector.router, reranker_router, ai_scoring_router,
+    reports.router, evaluation.router, evaluation_history_router, models_router, outline.router,
+    review_workbench_router,
+):
+    app.include_router(router, dependencies=[Depends(require_evaluation_scope)])
 
 
 @app.get("/health")

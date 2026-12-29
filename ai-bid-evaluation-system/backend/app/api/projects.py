@@ -7,6 +7,10 @@ from app.models.evaluation_task import EvaluationTask
 from app.models.project import Project
 from app.models.uploaded_file import UploadedFile
 from app.schemas.project import ProjectCreate, ProjectOut
+from app.services.project_scope import (
+    ProjectType, encode_remark, has_comparison_history, is_comparison,
+    project_type as stored_type, searchable_remark, visible_remark,
+)
 from app.services.project_delete_service import (
     ProjectDeleteBusyError,
     project_delete_service,
@@ -17,13 +21,23 @@ from app.utils.response import error_response, success_response
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
+def _project_out(project, has_history=False, *, archive=False):
+    result = ProjectOut.model_validate(project)
+    result.project_type = stored_type(project)
+    result.remark = visible_remark(project)
+    result.has_comparison_history = bool(has_history)
+    result.legacy_comparison = archive and result.project_type == "evaluation" and bool(has_history)
+    return result.model_dump(mode="json")
+
+
 @router.post("")
 def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
-    project = Project(**project_in.model_dump())
+    project = Project(**project_in.model_dump(exclude={"project_type", "remark"}),
+                      remark=encode_remark(project_in.project_type, project_in.remark))
     db.add(project)
     db.commit()
     db.refresh(project)
-    return success_response(ProjectOut.model_validate(project).model_dump(mode="json"))
+    return success_response(_project_out(project))
 
 
 @router.get("")
@@ -31,28 +45,36 @@ def list_projects(
     keyword: str | None = Query(None, description="按项目名称、招标单位或备注模糊搜索"),
     db: Session = Depends(get_db),
     limit: int | None = Query(None, ge=1, le=100),
+    project_type: ProjectType | None = None,
 ):
-    query = db.query(Project)
+    query = db.query(Project, has_comparison_history)
+    if project_type == "comparison":
+        # Old mixed projects expose their existing reports as a read-only archive.
+        query = query.filter(is_comparison | has_comparison_history)
+    elif project_type == "evaluation":
+        query = query.filter(~is_comparison)
     if keyword and keyword.strip():
         pattern = f"%{keyword.strip()}%"
         query = query.filter(
             or_(
                 Project.project_name.like(pattern),
                 Project.tender_unit.like(pattern),
-                Project.remark.like(pattern),
+                searchable_remark.like(pattern),
             )
         )
     query = query.order_by(Project.create_time.desc(), Project.id.desc())
     if limit is not None:
         query = query.limit(limit)
     projects = query.all()
-    data = [ProjectOut.model_validate(project).model_dump(mode="json") for project in projects]
+    data = [_project_out(project, history, archive=project_type == "comparison")
+            for project, history in projects]
     return success_response(data)
 
 
 @router.get("/stats")
 def get_project_stats(db: Session = Depends(get_db)):
     project_count = db.query(Project).count()
+    comparisons = db.query(Project).filter(is_comparison).count()
     uploaded_files_count = db.query(UploadedFile).count()
     completed_evaluations = (
         db.query(EvaluationTask)
@@ -67,6 +89,8 @@ def get_project_stats(db: Session = Depends(get_db)):
     return success_response(
         {
             "project_count": project_count,
+            "comparison_projects": comparisons,
+            "evaluation_projects": project_count - comparisons,
             "uploaded_files_count": uploaded_files_count,
             "completed_evaluations": completed_evaluations,
             "pending_tasks": pending_tasks,
@@ -76,11 +100,11 @@ def get_project_stats(db: Session = Depends(get_db)):
 
 @router.get("/{project_id}")
 def get_project(project_id: int, db: Session = Depends(get_db)):
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
+    row = db.query(Project, has_comparison_history).filter(Project.id == project_id).first()
+    if not row:
         return error_response("项目不存在", code=404, status_code=404)
 
-    return success_response(ProjectOut.model_validate(project).model_dump(mode="json"))
+    return success_response(_project_out(*row))
 
 
 @router.get("/{project_id}/delete-preview")

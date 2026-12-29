@@ -1,5 +1,7 @@
 <template>
   <FileSelectionPanel
+    :uploading="wb.uploading"
+    @upload="wb.uploadBatch"
     :tender-files="wb.tenderFiles"
     :bid-files="wb.bidFiles"
     :selected-tender-file-ids="wb.selectedTenderFileIds"

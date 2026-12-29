@@ -6,8 +6,10 @@ from datetime import datetime
 from uuid import uuid4
 
 from app.core.config import settings
-from app.models import EvaluationHistoryRun as Run, EvaluationTask, Project, ScoreItem
+from app.models import EvaluationHistoryRun as Run, EvaluationTask, Project, ScoreItem, UploadedFile
 from app.services.comparison_review import review_rule, summarize
+from app.services.model_registry import get_model
+from app.services.project_scope import comparison_role, project_type
 from app.services.evaluation_history_service import evaluation_history_service as history
 from app.services.evaluation_workflow_service import WorkflowContext, evaluation_workflow_service as flow
 from app.utils.json_utils import json_dumps_safe as dump
@@ -23,13 +25,20 @@ STAGES = {
 
 
 def submit_comparison(db, project_id, tender, ours, winner, model_selection=None):
-    if not db.query(Project.id).filter_by(id=project_id).with_for_update().first():
+    project = db.query(Project).filter_by(id=project_id).with_for_update().first()
+    if not project:
         raise ValueError("项目不存在")
+    if project_type(project) != "comparison":
+        raise ValueError("请在项目管理的 AI 对标分区新建项目并上传独立文件")
     groups = dict(tender=sorted(tender), ours=sorted(ours), winner=sorted(winner))
     all_ids = tender + ours + winner
     if len(set(all_ids)) != len(all_ids):
         raise ValueError("同一份文件不能重复选择或同时归属双方")
     flow.validate_workflow_files(db, project_id, tender, ours + winner)
+    names = dict(db.query(UploadedFile.id, UploadedFile.saved_filename).filter(
+        UploadedFile.project_id == project_id, UploadedFile.id.in_(all_ids)).all())
+    if any(comparison_role(names.get(fid, "")) != role for role, ids in groups.items() for fid in ids):
+        raise ValueError("文件归属与对标分组不符，请核对招标文件、我方标书和中标方标书")
     digest = hashlib.sha256(dump([project_id, groups]).encode()).hexdigest()
     scope = (COMPARISON_PREFIX + digest)[:64]
     active = db.query(Run).filter(Run.project_id == project_id, Run.selection_hash == scope,
@@ -45,15 +54,19 @@ def submit_comparison(db, project_id, tender, ours, winner, model_selection=None
     task.status, task.error_message, task.steps_json = "pending", None, "[]"
     task.context_json = dump({"chunk_modes": {str(fid): "plain" for fid in all_ids}})
     models = flow._bind_model_selection(task, model_selection)
+    for category, model_id in models["manual_overrides"].items():
+        spec = get_model(model_id)
+        if not spec or spec.category != category or not models["effective"].get(category):
+            raise ValueError("指定模型不可用或类型不符，请重新检测并选择对标模型")
     if not models["effective"].get("llm"):
-        raise ValueError("暂无可用大模型，请到一键AI评标检查模型状态或重新选择")
+        raise ValueError("暂无可用大模型，请检查对标模型状态或重新选择")
     db.flush()
     files = {role: [{"id": fid, "name": name} for fid, name in zip(ids, history._file_names(db, ids))]
              for role, ids in groups.items()}
     return history.create_at_accept(
         db, task, run_instance_id=uuid4().hex, model_selection=models,
         steps=[{"key": key, "status": "pending"} for key in STAGES],
-        summary={"files": files, "model": models["effective"]["llm"]},
+        summary={"files": files, "model": models["effective"]["llm"], "models": models["effective"]},
     )
 
 

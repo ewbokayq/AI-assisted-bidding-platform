@@ -75,7 +75,6 @@ import {
 import { getProjectEvidenceScoped, searchProjectEvidence } from '../api/evidence'
 import { deleteFile, getProjectFiles, uploadProjectFile } from '../api/files'
 import { getFileTables, getParseResult, parseFile } from '../api/parse'
-import { getProject } from '../api/projects'
 import {
   extractScoreItems,
   getScoreRuleTreeByProject,
@@ -146,19 +145,14 @@ const EMPTY_EVALUATION_DEMO_STATS = {
 
 export function useProjectWorkbench(projectId, options = {}) {
   const router = useRouter()
-  const {
-    initialTab = 'info',
-    onProjectLoadError = null
-  } = options || {}
+  const { initialTab = 'info' } = options
   const activeTab = ref(normalizeWorkbenchTab(initialTab))
   const uploadFileType = ref('tender')
   // ElementPlus Upload 的受控文件列表（用于支持一次多文件选择、上传后清空）
   const uploadFileList = ref([])
   const uploading = ref(false)
 
-  const project = ref(null)
   const files = ref([])
-  const projectLoading = ref(false)
   const filesLoading = ref(false)
   const parseLoadingMap = ref({})
   const chunkLoadingMap = ref({})
@@ -723,33 +717,6 @@ export function useProjectWorkbench(projectId, options = {}) {
     return Boolean(historyId) && selectionMatchesEvaluationTask.value
   })
 
-  const projectCode = computed(() => {
-    const id = String(project.value?.id || projectId || '')
-    return id ? `XM${id.padStart(7, '0')}` : '-'
-  })
-
-  const projectStatusText = computed(() => {
-    const status = effectiveEvaluationStatus.value
-    if (status === 'not_started') return '未开始'
-    if (status === 'running') return '评标进行中'
-    if (status === 'awaiting_confirmation') return '待确认切片策略'
-    if (status === 'completed') return '评标已完成'
-    if (status === 'failed') return '评标异常'
-    if (status === 'cancelled') return '已取消'
-    return '进行中'
-  })
-
-  const projectStatusType = computed(() => {
-    const status = effectiveEvaluationStatus.value
-    if (status === 'not_started') return 'info'
-    if (status === 'running') return 'primary'
-    if (status === 'awaiting_confirmation') return 'warning'
-    if (status === 'completed') return 'success'
-    if (status === 'failed') return 'danger'
-    if (status === 'cancelled') return 'info'
-    return 'success'
-  })
-
   const workflowProgressStatus = computed(() => {
     const status = effectiveEvaluationStatus.value
     if (status === 'completed') return 'success'
@@ -822,40 +789,6 @@ export function useProjectWorkbench(projectId, options = {}) {
   })
 
   const goBack = () => router.push({ name: 'projects' })
-
-  const fetchProject = async () => {
-    projectLoading.value = true
-    try {
-      const result = await getProject(projectId)
-      project.value = result.data
-      if (!result.data) {
-        const message = '项目不存在或无权访问'
-        if (typeof onProjectLoadError === 'function') {
-          onProjectLoadError(message)
-        } else {
-          ElMessage.error(message)
-        }
-        return false
-      }
-      return true
-    } catch (error) {
-      project.value = null
-      const status = error?.response?.status
-      const message =
-        error?.response?.data?.message ||
-        (status === 404 ? '项目不存在或无权访问' : null) ||
-        error?.message ||
-        '加载项目失败'
-      if (typeof onProjectLoadError === 'function') {
-        onProjectLoadError(message)
-      } else {
-        ElMessage.error(message)
-      }
-      return false
-    } finally {
-      projectLoading.value = false
-    }
-  }
 
   const syncEvaluationFileSelection = () => {
     pruneEvaluationFileSelection()
@@ -1112,7 +1045,7 @@ export function useProjectWorkbench(projectId, options = {}) {
       return
     }
     try {
-      await deleteFile(file.id)
+      await deleteFile(file.id, { projectId })
       ElMessage.success('文件已删除')
       stopEvaluationPolling()
       evaluationStuckWarning.value = false
@@ -1147,14 +1080,19 @@ export function useProjectWorkbench(projectId, options = {}) {
       ElMessage.warning('请先选择文件')
       return
     }
+    await uploadBatch(uploadFileType.value, [...uploadFileList.value])
+    uploadFileList.value = []
+  }
+
+  const uploadBatch = async (fileType, filesToUpload) => {
+    if (uploading.value) return
     uploading.value = true
     try {
-      const filesToUpload = [...uploadFileList.value]
       for (const uploadFile of filesToUpload) {
         const raw = uploadFile?.raw
         if (!raw) continue
         const fileName = uploadFile?.name || uploadFile?.uid || '文件'
-        const localError = validateUploadFile(uploadFileType.value, fileName)
+        const localError = validateUploadFile(fileType, fileName)
         if (localError) {
           ElMessage.error(`${fileName}：${localError}`)
           continue
@@ -1163,7 +1101,7 @@ export function useProjectWorkbench(projectId, options = {}) {
         try {
           await uploadProjectFile({
             projectId,
-            fileType: uploadFileType.value,
+            fileType,
             file: raw
           })
           ElMessage.success(`上传成功 ${fileName}`)
@@ -1182,14 +1120,11 @@ export function useProjectWorkbench(projectId, options = {}) {
         pruneEvaluationFileSelection()
       }
 
-      // 上传完成后清空文件列表，允许立即继续上传
-      uploadFileList.value = []
-
       // 让评标任务/演示数据跟随当前选择实时变化
-      if (uploadFileType.value === 'tender' && tenderFiles.value.length === 1) {
+      if (fileType === 'tender' && tenderFiles.value.length === 1) {
         selectedTenderFileIds.value = [tenderFiles.value[0].id]
       }
-      if (uploadFileType.value === 'bid' && bidFiles.value.length === 1) {
+      if (fileType === 'bid' && bidFiles.value.length === 1) {
         selectedBidFileIds.value = [bidFiles.value[0].id]
       }
       await fetchEvaluationTask()
@@ -3936,8 +3871,6 @@ export function useProjectWorkbench(projectId, options = {}) {
   )
 
   onMounted(async () => {
-    const ok = await fetchProject()
-    if (!ok) return
     await fetchFiles()
     await fetchEvaluationTask()
     await loadEvaluationHistory({ silent: true })
@@ -3966,9 +3899,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     uploadFileType,
     uploadFileList,
     uploading,
-    project,
     files,
-    projectLoading,
     filesLoading,
     parseLoadingMap,
     chunkLoadingMap,
@@ -4134,9 +4065,6 @@ export function useProjectWorkbench(projectId, options = {}) {
     tenderFiles,
     bidFiles,
     firstTenderFile,
-    projectCode,
-    projectStatusText,
-    projectStatusType,
     workflowProgressStatus,
     scoreSummary,
     evidenceGroups,
@@ -4167,6 +4095,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     stepStatusType,
     stepStatusClass,
     submitUpload,
+    uploadBatch,
     handleParse,
     showParseResult,
     showParseResultPicker,

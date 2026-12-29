@@ -1,9 +1,11 @@
 import request from './request'
 
-export function uploadProjectFile({ projectId, fileType, file }) {
+export function uploadProjectFile({ projectId, fileType, file, projectType = 'evaluation', comparisonRole }) {
   const formData = new FormData()
   formData.append('project_id', projectId)
   formData.append('file_type', fileType)
+  formData.append('project_type', projectType)
+  if (comparisonRole) formData.append('comparison_role', comparisonRole)
   formData.append('file', file)
 
   return request.post('/api/files/upload', formData, {
@@ -16,13 +18,15 @@ export function uploadProjectFile({ projectId, fileType, file }) {
 
 export function getProjectFiles(projectId, options = {}) {
   return request.get(`/api/files/project/${projectId}`, {
+    params: { project_type: options.projectType || 'evaluation' },
     silent: options.silent ?? false,
     skipErrorToast: options.skipErrorToast ?? options.silent ?? false
   })
 }
 
-export function deleteFile(fileId) {
+export function deleteFile(fileId, { projectType = 'evaluation', projectId } = {}) {
   return request.delete(`/api/files/${fileId}`, {
+    params: { project_type: projectType, project_id: projectId },
     skipFriendlyError: true
   })
 }

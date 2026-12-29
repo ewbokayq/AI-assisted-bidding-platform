@@ -1,9 +1,14 @@
 <template>
   <div class="tab-evaluation">
-    <EvaluationHistoryPanel />
+    <EvaluationHistoryPanel v-if="wb.evaluationHistoryGroups.length || wb.evaluationHistoryError" />
 
     <el-card shadow="never" class="workbench-card file-select-card">
-      <template #header>评标文件选择</template>
+      <template #header>
+        <div class="section-header">
+          <span>评标文件选择</span>
+          <el-button type="primary" plain size="small" @click="wb.activeTab = 'info'">管理评标文件</el-button>
+        </div>
+      </template>
       <EvaluationFilePicker />
       <el-alert
         v-if="wb?.evaluationFileHistoryHint"
@@ -343,6 +348,7 @@ const evaluationErrorFriendly = computed(() => {
 <style scoped>
 .section-header {
   display: flex;
+  justify-content: space-between;
   align-items: center;
   gap: 10px;
 }
@@ -361,7 +367,7 @@ const evaluationErrorFriendly = computed(() => {
 }
 
 .file-select-card :deep(.el-card__body) {
-  padding-top: 8px;
+  padding-top: 16px;
 }
 
 .hint-alert {
