@@ -1592,7 +1592,7 @@ class EvaluationHistoryService:
                 )
                 if live_progress:
                     progress = {**(progress if isinstance(progress, dict) else {}), **live_progress}
-                    failed_items = list(live_progress.get("failed_items") or failed_items)
+                    failed_items = list(live_progress.get("failed_items", failed_items))
             except Exception:
                 logger.exception(
                     "读取补强建议失败明细失败 history_run_id=%s", getattr(run, "id", None)
@@ -1600,8 +1600,7 @@ class EvaluationHistoryService:
                 if not failed_items and isinstance(progress, dict):
                     failed_items = list(progress.get("failed_items") or [])
             partial_failure = bool(
-                step_result.get("partial_failure")
-                or (isinstance(progress, dict) and progress.get("failed_count"))
+                progress.get("failed_count", step_result.get("partial_failure"))
                 or failed_items
             )
             detail_retained = bool(failed_items) or bool(
@@ -1885,18 +1884,17 @@ class EvaluationHistoryService:
                 result["failed_count"] = improvement_progress.get(
                     "failed_count", result.get("failed_count")
                 )
-                result["failed_items"] = improvement_progress.get("failed_items") or result.get(
-                    "failed_items"
-                ) or []
+                result["failed_items"] = improvement_progress.get("failed_items", result.get("failed_items") or [])
                 result["status_by_score_item_id"] = improvement_progress.get(
                     "status_by_score_item_id"
                 ) or result.get("status_by_score_item_id") or {}
                 if improvement_progress.get("current_llm") and not result.get("llm_model"):
                     result["llm_model"] = improvement_progress.get("current_llm")
-                if improvement_progress.get("partial_failure") or int(
-                    improvement_progress.get("failed_count") or 0
-                ):
-                    result["partial_failure"] = True
+                if "failed_count" in improvement_progress:
+                    result["partial_failure"] = bool(improvement_progress["failed_count"])
+                    if not result["partial_failure"] and improvement_progress.get("status") == "completed":
+                        result.pop("error_detail", None)
+                        step["message"] = improvement_progress.get("message") or step.get("message")
                 step["result"] = result
             merged_steps.append(step)
         steps = merged_steps
@@ -2280,13 +2278,21 @@ class EvaluationHistoryService:
         return [cards[file_id] for file_id in tender_ids if file_id in cards]
 
     def _find_tree_node(self, nodes: list[dict], score_item_id: int) -> dict | None:
-        for node in nodes or []:
-            if int(node.get("score_item_id") or 0) == score_item_id or int(node.get("id") or 0) == score_item_id:
+        # Tree IDs may be strings or collide with unrelated score item IDs.
+        legacy = None
+        stack = list(nodes or [])
+        while stack:
+            node = stack.pop()
+            children = node.get("children") or []
+            stack.extend(children)
+            if children or node.get("node_type") == "category":
+                continue
+            item_id = node.get("score_item_id") or (node.get("ai_score_result") or {}).get("score_item_id")
+            if str(item_id) == str(score_item_id):
                 return node
-            found = self._find_tree_node(node.get("children") or [], score_item_id)
-            if found:
-                return found
-        return None
+            if not item_id and str(node.get("id")) == str(score_item_id):
+                legacy = node
+        return legacy
 
     @staticmethod
     def _stem(name: str) -> str:

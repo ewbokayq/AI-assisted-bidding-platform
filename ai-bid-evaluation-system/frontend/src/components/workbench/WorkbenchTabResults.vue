@@ -223,6 +223,8 @@ const activeRows = computed(() => {
     return {
       ...row,
       improvementFailed: Boolean(fail),
+      hasRuleSuggestion: fail?.generation_source === 'rule_fallback',
+      retainedSuggestion: Boolean(fail?.has_completed_content),
       improvementFailureReason: fail?.error_message || fail?.error || '',
       improvementFailureCategory: fail?.error_category_label || fail?.error_category || ''
     }

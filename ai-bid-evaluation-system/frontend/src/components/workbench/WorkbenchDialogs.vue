@@ -1031,7 +1031,7 @@
 
     <el-dialog
       v-model="wb.improvementFailureDialogVisible"
-      title="AI补强建议生成失败明细"
+      title="补强模型生成失败明细"
       width="1080px"
       destroy-on-close
       class="improvement-failure-dialog"
@@ -1039,8 +1039,10 @@
       <div v-loading="wb.improvementFailureDialogLoading" class="improvement-failure-body">
         <div class="improvement-failure-stats">
           <span>总评分项：{{ wb.improvementFailureDialog?.total ?? 0 }}</span>
-          <span>生成成功：{{ wb.improvementFailureDialog?.success_count ?? 0 }}</span>
-          <span>生成失败：{{ wb.improvementFailureDialog?.failed_count ?? 0 }}</span>
+          <span v-if="wb.improvementFailureDialog?.covered_count != null">已有建议 {{ wb.improvementFailureDialog.covered_count }} 项</span>
+          <span>模型生成 {{ wb.improvementFailureDialog?.success_count ?? 0 }} 项</span>
+          <span>模型失败 {{ wb.improvementFailureDialog?.failed_count ?? 0 }} 项</span>
+          <span v-if="wb.improvementFailureDialog?.fallback_count">其中 {{ wb.improvementFailureDialog.fallback_count }} 项已提供规则建议</span>
           <span v-if="Number(wb.improvementFailureDialog?.pending_count || 0) > 0">
             未处理/进行中：{{ wb.improvementFailureDialog.pending_count }}
           </span>
@@ -1064,6 +1066,8 @@
           <el-table-column label="评分项名称" min-width="180">
             <template #default="{ row }">
               <div class="fail-item-name">{{ row.item_name || `评分项#${row.score_item_id || '?'}` }}</div>
+              <div v-if="row.generation_source === 'rule_fallback'" class="fail-item-section">已提供规则建议</div>
+              <div v-else-if="row.has_completed_content" class="fail-item-section">已保留上一版建议</div>
               <div v-if="row.section_path || row.category" class="fail-item-section">
                 {{ row.section_path || row.category }}
               </div>

@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from app.services.llm_client import llm_client
+from app.services.excel_score_hierarchy import score_column_bounds
 from app.services.score_table_layout import direct_rule, normalize_score_tables, prepare_rows
 
 logger = logging.getLogger(__name__)
@@ -179,7 +180,9 @@ def extract_score_tables(tables: list[dict]) -> tuple[list[dict], list[str]]:
                     warnings.append(f"{table_id} 第{rule['source_row']}行上级路径不是数组，需核对层级")
                     raw_path = []
                 path = [str(part).strip() for part in raw_path if isinstance(part, str) and part.strip()]
-                rule.update(category=category, parent_path=path, ai_reason=f"score_min=0;score_max={score}")
+                bounds = score_column_bounds(score_text, row_text) if score_columns and score_text.strip() else None
+                lower = bounds[0] if bounds and bounds[1] == score else score_column_bounds(format(score, "f"), row_text)[0]
+                rule.update(category=category, parent_path=path, ai_reason=f"score_min={lower};score_max={score}")
                 _add_source(rule, table, table_id, row)
                 table_items.append(rule)
                 accounted.add(rule["source_row"])

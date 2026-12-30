@@ -31,6 +31,7 @@ def score_project(project_id: int, db: Session = Depends(get_db)):
             "success_count": result["success_count"],
             "failed_count": result["failed_count"],
             "pending_count": result["pending_count"],
+            "no_evidence_count": result["no_evidence_count"],
         },
         message=(
             "success"

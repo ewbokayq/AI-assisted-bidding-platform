@@ -21,7 +21,7 @@ EVIDENCE_VERIFY_STATUSES = {"unchecked", "supported", "insufficient"}
 RISK_VERIFY_STATUSES = {"unchecked", "ignored", "confirmed"}
 
 
-from app.services.score_policy import public_result
+from app.services.score_policy import NO_EVIDENCE_ZERO, public_result
 
 
 class HistoryManualScoreService:
@@ -460,6 +460,7 @@ class HistoryManualScoreService:
             return True
         if ai.get("score_status") in {
             "success_no_evidence",
+            NO_EVIDENCE_ZERO,
             "parse_failed",
             "need_review",
             "model_failed",

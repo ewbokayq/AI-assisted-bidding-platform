@@ -59,10 +59,10 @@
                     {{ row.contentSummary }}
                     <span
                       v-if="row.improvementFailed"
-                      class="improvement-fail-tag"
+                      class="improvement-fail-tag" :class="{ retained: row.hasRuleSuggestion || row.retainedSuggestion }"
                       :title="row.improvementFailureReason || 'AI补强建议生成失败'"
                     >
-                      AI补强建议生成失败
+                      {{ row.hasRuleSuggestion ? '已有规则建议，可重试模型' : row.retainedSuggestion ? '已保留上版建议，可重试模型' : '补强模型生成失败' }}
                     </span>
                   </div>
                   <div v-if="row.ruleSummary && row.ruleSummary !== row.contentSummary" class="content-sub" :title="row.ruleText">
@@ -70,7 +70,11 @@
                   </div>
                 </td>
                 <td class="col-range">{{ formatRange(row.minScore, row.maxScore) }}</td>
-                <td class="col-score">{{ formatScore(row.suggestedScore) }}</td>
+                <td class="col-score">
+                  <span v-if="row.suggestedScore == null" class="status-text pending">待补评</span>
+                  <template v-else>{{ formatScore(row.suggestedScore) }}</template>
+                  <small v-if="row.scoreStatus === 'no_evidence_zero'" class="zero-reason">未检出有效证据</small>
+                </td>
                 <td class="col-score">{{ formatScore(row.finalScore) }}</td>
                 <td class="col-status">
                   <span class="status-text" :class="row.isManualScored ? 'confirmed' : 'pending'">
@@ -128,20 +132,22 @@ const filterOptions = computed(() => {
   const all = props.rows || []
   return [
     { value: 'all', label: '全部评分项', count: all.length },
+    { value: 'no_evidence_zero', label: '无有效证据计 0 分', count: all.filter(row => row.scoreStatus === 'no_evidence_zero').length },
+    { value: 'ai_pending', label: 'AI 待补评', count: all.filter(row => row.suggestedScore == null).length },
     {
       value: 'improvement_failed',
-      label: '补强建议生成失败',
+      label: '补强模型可重试',
       count: improvementFailedCount.value
     },
     { value: 'pending', label: '未人工评分', count: all.filter((row) => !row.isManualScored).length },
     { value: 'scored', label: '已人工评分', count: all.filter((row) => row.isManualScored).length },
     { value: 'need_review', label: '需要重点复核', count: all.filter((row) => row.needReview).length }
-  ]
+  ].filter(item => item.count || item.value === props.filter || !['no_evidence_zero', 'ai_pending'].includes(item.value))
 })
 
 const emptyMessage = computed(() => {
   if (props.filter === 'improvement_failed' && improvementFailedCount.value === 0) {
-    return '当前评分文件没有补强建议生成失败的评分项'
+    return '当前文件没有需要重试补强模型的评分项'
   }
   return '当前筛选条件下没有评分项'
 })
@@ -241,6 +247,9 @@ defineExpose({ getScrollTop, setScrollTop, scrollRef })
   border: 1px solid #fecdca;
   white-space: nowrap;
 }
+
+.improvement-fail-tag.retained { color: #935d00; background: #fff8eb; border-color: #f0d9a8; }
+.zero-reason { color: #935d00; display: block; margin-top: 3px; }
 
 .search-input {
   width: 320px;

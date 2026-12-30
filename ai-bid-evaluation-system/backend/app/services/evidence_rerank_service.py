@@ -258,8 +258,6 @@ class EvidenceRerankService:
 
         for score_item in score_items:
             selected = self.search_score_item_evidence(db, score_item, bid_file_ids)
-            if not selected:
-                continue
             if not any(row["is_valid_evidence"] for row in selected):
                 stats["no_valid_items"] += 1
             for row in selected:

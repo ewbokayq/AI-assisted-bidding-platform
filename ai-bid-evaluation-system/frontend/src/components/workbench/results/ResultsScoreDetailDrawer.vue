@@ -42,10 +42,10 @@
 
         <section class="section">
           <div class="ai-title-row">
-            <div class="section-title no-margin">AI建议分与评分理由</div>
+            <div class="section-title no-margin">AI 建议分与评分理由</div>
             <div class="ai-score-box">
               <span class="ai-score-label">AI建议分</span>
-              <strong class="ai-score-value">{{ formatScoreWithUnit(aiSuggested) }}</strong>
+              <strong class="ai-score-value">{{ aiSuggested == null ? '待补评' : formatScoreWithUnit(aiSuggested) }}</strong>
             </div>
           </div>
           <pre class="reason-text">{{ aiReason || '—' }}</pre>
@@ -80,7 +80,7 @@
         <div class="manual-title-row">
           <div class="manual-title-left">
             <div class="manual-title">人工评分</div>
-            <span class="manual-ref">AI建议分仅供参考：{{ formatScore(aiSuggested) }}</span>
+            <span class="manual-ref">AI 建议分仅供参考，人工评分请按招标规则填写。</span>
           </div>
         </div>
 
@@ -201,7 +201,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CircleCheckFilled, WarningFilled } from '@element-plus/icons-vue'
 
-import { formatScoreDisplay, formatScoreRange } from '../../../utils/scoreListBuilder'
+import { formatScoreDisplay, formatScoreRange, scoreReviewNote } from '../../../utils/scoreListBuilder'
 import { extractRiskFact, mergeReviewerComment } from '../../../utils/riskVerify'
 import ResultsEvidenceList from './ResultsEvidenceList.vue'
 import ResultsImprovementSuggestion from './ResultsImprovementSuggestion.vue'
@@ -268,11 +268,11 @@ const maxScore = computed(() => {
   return Number.isFinite(number) ? number : 100
 })
 const allowedScores = computed(() => {
-  const values = scoringMeta.value.allowed_scores
+  const values = scoringMeta.value.allowed_scores ?? props.row?.allowedScores
   return Array.isArray(values) ? values.map((item) => Number(item)).filter((item) => Number.isFinite(item)) : []
 })
 const scoreStep = computed(() => {
-  const step = Number(scoringMeta.value.score_step)
+  const step = Number(scoringMeta.value.score_step ?? node.value.score_step)
   return Number.isFinite(step) && step > 0 ? step : null
 })
 
@@ -297,29 +297,16 @@ const legalScoreHint = computed(() => {
 
 const aiSuggested = computed(() => scoreResult.value.suggested_score ?? props.row?.suggestedScore)
 const aiReason = computed(() => scoreResult.value.score_reason || props.row?.scoreReason || '')
-const riskText = computed(() => scoreResult.value.risk_warning || props.row?.riskWarning || '')
-const hasRiskSignal = computed(() => {
-  if (props.row?.hasRiskSignal) return true
-  if (riskText.value) return true
-  const status = scoreResult.value.score_status || props.row?.scoreStatus
-  return ['success_no_evidence', 'parse_failed', 'need_review', 'model_failed'].includes(status)
-})
-
-const aiAnomaly = computed(() => {
-  const suggested = Number(aiSuggested.value)
-  if (!Number.isFinite(suggested)) return false
-  if (Number.isFinite(minScore.value) && suggested < minScore.value) return true
-  if (Number.isFinite(maxScore.value) && suggested > maxScore.value) return true
-  return false
-})
-const aiStatusAlert = computed(() => {
-  const status = scoreResult.value.score_status || props.row?.scoreStatus
-  if (status === 'success_no_evidence') return '未找到有效证据，建议人工复核'
-  if (status === 'parse_failed') return 'AI返回格式异常，建议人工复核'
-  if (status === 'model_failed') return '模型调用失败，建议人工复核'
-  if (aiAnomaly.value) return 'AI建议分超出合法范围，请人工按规则复核（不修改原始AI分数）'
-  return ''
-})
+const aiStatusAlert = computed(() => scoreReviewNote({
+  scoreStatus: scoreResult.value.score_status || props.row?.scoreStatus,
+  suggestedScore: aiSuggested.value,
+  minScore: minScore.value,
+  maxScore: maxScore.value,
+  allowedScores: allowedScores.value,
+  scoreStep: scoreStep.value
+}))
+const riskText = computed(() => scoreResult.value.risk_warning || props.row?.riskWarning || aiStatusAlert.value)
+const hasRiskSignal = computed(() => Boolean(props.row?.hasRiskSignal || riskText.value))
 
 const currentScoreNumber = computed(() => normalizeScore(form.finalScoreText))
 const diffText = computed(() => {
@@ -428,10 +415,6 @@ function syncFormFromDetail() {
   baseline.comment = form.comment
   baseline.evidenceVerifyStatus = form.evidenceVerifyStatus
   baseline.riskVerifyStatus = form.riskVerifyStatus
-}
-
-function formatScore(value) {
-  return formatScoreDisplay(value)
 }
 
 function formatScoreWithUnit(value) {

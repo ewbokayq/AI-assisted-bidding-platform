@@ -83,108 +83,52 @@
         </el-table-column>
         <el-table-column label="执行结果" min-width="280">
           <template #default="{ row }">
-            <div v-if="row.key === 'ai_score' && aiScoreProgress(row)" class="ai-score-progress">
-              <div class="ai-score-title">
-                {{
-                  aiScoreProgress(row).status === 'completed' ||
-                  aiScoreProgress(row).status === 'completed_with_failures'
-                    ? 'AI评分已完成'
-                    : 'AI评分进行中'
-                }}
-              </div>
-              <el-progress
-                :percentage="Number(aiScoreProgress(row).percent || 0)"
-                :stroke-width="12"
-                :status="aiScoreProgressStatus(row)"
-              />
+            <div v-if="row.key === 'ai_score' && scoring" class="ai-score-progress">
+              <div class="ai-score-title">已处理 {{ scoring.completed ?? 0 }} / {{ scoring.total }} 项</div>
+              <el-progress :percentage="Number(scoring.percent || 0)" :stroke-width="9"
+                           :status="progressStatus(scoring, scoring.incomplete)" />
               <div class="ai-score-meta">
-                进度：{{ Number(aiScoreProgress(row).percent || 0) }}%
-              </div>
-              <div class="ai-score-meta">
-                已完成：{{ aiScoreProgress(row).completed || 0 }} /
-                {{ aiScoreProgress(row).total || 0 }}条
-                <span v-if="aiScoreProgress(row).failed_count">
-                  （失败 {{ aiScoreProgress(row).failed_count }} 条）
-                </span>
-              </div>
-              <div v-if="aiScoreProgress(row).current_index && row.status === 'running'" class="ai-score-meta">
-                正在执行：第{{ aiScoreProgress(row).current_index }}条评分规则
-                <template v-if="aiScoreProgress(row).current_item_name">
-                  （{{ aiScoreProgress(row).current_item_name }}）
+                <template v-if="scoring.modelCount != null">
+                  模型计分 {{ scoring.modelCount }} 项 · 无有效证据计 0 分 {{ scoring.no_evidence_count }} 项
                 </template>
-                <template v-if="aiScoreProgress(row).waiting_model">；等待模型响应中</template>
+                <template v-else-if="scoring.success_count != null">已计分 {{ scoring.success_count }} 项</template>
+              </div>
+              <div v-if="scoring.incomplete" class="ai-score-meta caution">
+                <span v-if="scoring.pending">待补评 {{ scoring.pending }} 项</span>
+                <span v-if="scoring.failed">评分失败 {{ scoring.failed }} 项</span>
+                <span>请在「评分结果」核对原因</span>
+              </div>
+              <div v-if="scoring.current_index && row.status === 'running'" class="ai-score-meta">
+                正在处理第 {{ scoring.current_index }} 项 {{ scoring.current_item_name }}
+                <template v-if="scoring.waiting_model"> · 等待模型响应</template>
               </div>
               <div class="ai-score-meta">
-                当前大语言模型：{{
-                  normalizeModelDisplayName(
-                    aiScoreProgress(row).current_llm || row.result?.llm_model || '—'
-                  )
-                }}
+                评分模型 {{ normalizeModelDisplayName(scoring.current_llm || row.result?.llm_model || '—') }}
               </div>
             </div>
-            <div
-              v-else-if="row.key === 'improvement_suggestions' && improvementProgress(row)"
-              class="ai-score-progress"
-            >
-              <div class="ai-score-title">
-                {{
-                  improvementProgress(row).status === 'completed'
-                    ? 'AI投标文件补强建议已完成'
-                    : improvementProgress(row).status === 'completed_with_failures' ||
-                        improvementProgress(row).status === 'failed'
-                      ? 'AI投标文件补强建议部分失败'
-                      : improvementProgress(row).preparing && !improvementProgress(row).total
-                        ? '正在准备补强分析'
-                        : 'AI投标文件补强建议生成中'
-                }}
-              </div>
-              <el-progress
-                :percentage="Number(improvementProgress(row).percent || 0)"
-                :stroke-width="12"
-                :status="improvementProgressStatus(row)"
-              />
+            <div v-else-if="row.key === 'improvement_suggestions' && suggestions" class="ai-score-progress">
+              <div v-if="!suggestions.total && row.status === 'running'" class="ai-score-title">正在准备补强分析</div>
+              <template v-else>
+                <div class="ai-score-title">
+                  已处理 {{ suggestions.processed }} / {{ suggestions.total }} 项
+                  <template v-if="suggestions.covered_count != null"> · 已有建议 {{ suggestions.covered_count }} 项</template>
+                </div>
+                <el-progress :percentage="suggestions.percent" :stroke-width="9"
+                             :status="progressStatus(suggestions, suggestions.failed_count || suggestions.status === 'incomplete')" />
+                <div class="ai-score-meta">
+                  模型生成 {{ suggestions.success_count }} 项
+                  <template v-if="suggestions.fallback_count"> · 已提供规则建议 {{ suggestions.fallback_count }} 项</template>
+                  <template v-if="suggestions.remaining"> · 剩余 {{ suggestions.remaining }} 项</template>
+                </div>
+                <div v-if="suggestions.status === 'incomplete'" class="ai-score-meta caution">
+                  历史建议未覆盖全部评分项，可在「评分结果」中逐项生成。
+                </div>
+                <div v-if="suggestions.failed_count" class="ai-score-meta caution">
+                  模型生成失败 {{ suggestions.failed_count }} 项，可重试
+                </div>
+              </template>
               <div class="ai-score-meta">
-                进度：{{ Number(improvementProgress(row).percent || 0) }}%
-              </div>
-              <div class="ai-score-meta">
-                {{
-                  row.status === 'success' ||
-                  improvementProgress(row).status === 'completed' ||
-                  improvementProgress(row).status === 'completed_with_failures' ||
-                  improvementProgress(row).status === 'failed'
-                    ? '已完成'
-                    : '正在分析'
-                }}：{{
-                  improvementProgress(row).processed ||
-                  improvementProgress(row).completed ||
-                  0
-                }}
-                /
-                {{ improvementProgress(row).total || 0 }}项
-              </div>
-              <div class="ai-score-meta">
-                已成功：{{ improvementProgress(row).success_count || 0 }}项
-                ；失败：{{ improvementProgress(row).failed_count || 0 }}项
-                ；剩余：{{
-                  improvementProgress(row).remaining != null
-                    ? improvementProgress(row).remaining
-                    : Math.max(
-                        Number(improvementProgress(row).total || 0) -
-                          Number(
-                            improvementProgress(row).processed ||
-                              improvementProgress(row).completed ||
-                              0
-                          ),
-                        0
-                      )
-                }}项
-              </div>
-              <div class="ai-score-meta">
-                当前使用模型：{{
-                  normalizeModelDisplayName(
-                    improvementProgress(row).current_llm || row.result?.llm_model || '—'
-                  )
-                }}
+                补强模型 {{ normalizeModelDisplayName(suggestions.current_llm || row.result?.llm_model || '—') }}
               </div>
             </div>
             <span v-else>{{ row.message || '—' }}</span>
@@ -211,7 +155,7 @@ import { normalizeModelDisplayName } from '../../utils/modelDisplay'
 import {
   extractAiScoreProgress,
   extractImprovementProgress,
-  isMeaningfulProgress,
+  summarizeScoring,
   normalizeImprovementProgress
 } from '../../utils/evaluationProgress'
 
@@ -253,6 +197,7 @@ const checklist = computed(() => {
   ]
 })
 const summaryTitle = computed(() => {
+  if (wb.isEvaluationCompleted && scoring.value?.incomplete) return '流程已结束，评分待复核'
   if (started.value) return wb.workflowStatusText(status.value)
   if (wb.filesError) return '文件加载失败'
   if (wb.filesLoading || wb.uploading) return '正在更新文件'
@@ -271,48 +216,22 @@ const message = computed(() => {
   if (!modelReady.value) return '请在内网模型中确认可用的大语言模型。'
   if (wb.isEvaluationCompleted) return '再次评标会生成新记录，原有结果和人工评分将保留。'
   if (started.value) return status.value === 'failed' ? '' : wb.evaluationStatusHint
-  return '系统将提取评分规则，逐项查找投标依据并生成评分建议。'
+  return '系统会逐项评分并生成补强建议。未检出有效证据的条目按 0 分计，请核对投标原文。'
 })
 
-function aiScoreProgress(row) {
-  return extractAiScoreProgress(displayedTask.value, row)
-}
+const scoring = computed(() => {
+  const step = wb.evaluationStepsDisplay.find(row => row.key === 'ai_score')
+  return summarizeScoring(extractAiScoreProgress(displayedTask.value, step))
+})
 
-function aiScoreProgressStatus(row) {
-  const progress = aiScoreProgress(row)
-  if (!progress) return undefined
-  if (progress.failed_count > 0) return 'warning'
-  if (progress.percent >= 100 && (progress.status || '').startsWith('completed')) return 'success'
-  return undefined
-}
+const suggestions = computed(() => {
+  const step = wb.evaluationStepsDisplay.find(row => row.key === 'improvement_suggestions')
+  const raw = extractImprovementProgress(displayedTask.value, step)
+  return normalizeImprovementProgress(raw || (step?.status === 'running' ? {} : null), step)
+})
 
-function improvementProgress(row) {
-  const raw = extractImprovementProgress(displayedTask.value, row)
-  const progress = normalizeImprovementProgress(raw, row)
-  if (isMeaningfulProgress(progress)) return progress
-  // Running without counters yet — preparing shell only (not for completed steps).
-  if (row?.key === 'improvement_suggestions' && row?.status === 'running') {
-    return {
-      status: 'running',
-      percent: 0,
-      total: 0,
-      processed: 0,
-      completed: 0,
-      success_count: 0,
-      failed_count: 0,
-      remaining: 0,
-      current_llm: row?.result?.llm_model || null,
-      preparing: true
-    }
-  }
-  // Completed / idle without meaningful data: do not fake 0%.
-  return null
-}
-
-function improvementProgressStatus(row) {
-  const progress = improvementProgress(row)
-  if (!progress) return undefined
-  if (progress.failed_count > 0) return 'warning'
+function progressStatus(progress, warning) {
+  if (warning) return 'warning'
   if (progress.percent >= 100 && (progress.status || '').startsWith('completed')) return 'success'
   return undefined
 }
@@ -361,7 +280,9 @@ dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-weight: 600; }
 .section-header small { color: var(--wb-muted); font-weight: 400; }
 .ai-score-progress { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
 .ai-score-title { font-weight: 600; }
-.ai-score-meta { font-size: 12px; color: #515154; }
+.ai-score-meta { font-size: 13px; line-height: 1.6; color: var(--wb-muted); }
+.ai-score-meta.caution { color: #935d00; }
+.caution span + span::before { content: ' · '; }
 @media (max-width: 970px) {
   .evaluation-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .configuration { display: contents; }

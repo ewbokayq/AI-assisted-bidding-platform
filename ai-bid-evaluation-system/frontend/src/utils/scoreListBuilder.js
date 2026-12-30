@@ -11,7 +11,7 @@ function truncateText(text, max = 72) {
 function leafHasRiskSignal(leaf) {
   const ai = leaf?.ai_score_result || {}
   if (leaf?.need_manual_review || ai.need_manual_review || ai.risk_warning) return true
-  if (['success_no_evidence', 'parse_failed', 'need_review', 'model_failed'].includes(ai.score_status)) {
+  if (['no_evidence_zero', 'success_no_evidence', 'parse_failed', 'need_review', 'model_failed'].includes(ai.score_status)) {
     return true
   }
   if (leaf?.review_status === 'risk') return true
@@ -164,6 +164,22 @@ function scoresAlmostEqual(left, right) {
   return Math.abs(Number(left) - Number(right)) < 1e-9
 }
 
+export function scoreReviewNote({ scoreStatus, suggestedScore, minScore, maxScore, allowedScores, scoreStep }) {
+  if (scoreStatus === 'no_evidence_zero') {
+    return '未检索到有效证据，本项按 0 分计，即使招标最低分高于 0。请核对投标原文及附件，确认是否有遗漏。'
+  }
+  if (scoreStatus === 'success_no_evidence') return '本次历史评标未找到有效证据，未计分，请人工复核。'
+  if (scoreStatus === 'parse_failed') return '模型返回内容未通过校验，请人工复核。'
+  if (scoreStatus === 'model_failed') return '模型调用异常，请人工复核。'
+  if (suggestedScore == null || suggestedScore === '') return '待补评。本项未计入 AI 得分，请核对评分规则和投标原文。'
+  const score = Number(suggestedScore)
+  if (score < minScore || score > maxScore) return 'AI 建议分超出评分范围，请人工复核。'
+  const offGrade = allowedScores?.length
+    ? !allowedScores.some(value => scoresAlmostEqual(value, score))
+    : scoreStep > 0 && !scoresAlmostEqual((score - minScore) / scoreStep, Math.round((score - minScore) / scoreStep))
+  return offGrade ? 'AI 建议分在评分范围内，介于招标档位之间。请核对理由，人工评分仍需符合招标档位。' : ''
+}
+
 /**
  * Resolve the score used by overview stats.
  * Priority: saved valid manual score (including 0) > AI suggested score.
@@ -216,12 +232,12 @@ export function resolveLegalScoreBounds(row) {
 }
 
 /**
- * Aspect overview counters for the current tender Excel only.
+ * Aspect overview counters for the current tender file.
  *
  * - atLegalMinCount: effective score equals THAT item's legal minimum
  * - atLegalMaxCount: effective score equals THAT item's legal maximum
- * - zeroScoreCount ("未找到证据"): effective score === 0
- *   (UI label is "未找到证据", but the rule is purely score===0, not evidence-list emptiness)
+ * - zeroScoreCount: effective score === 0, including manual scores
+ * - noEvidenceCount: AI applied the explicit no-evidence rule, even if a reviewer later changed the score
  *
  * The three counters are NOT mutually exclusive.
  * Effective score priority: saved manual score (incl. 0) > AI suggested score.
@@ -230,9 +246,11 @@ export function computeAspectScoreStatCounts(rows = []) {
   let atLegalMinCount = 0
   let atLegalMaxCount = 0
   let zeroScoreCount = 0
+  let noEvidenceCount = 0
 
   for (const row of rows || []) {
     if (!row || !row.scoreItemId) continue
+    if (row.scoreStatus === 'no_evidence_zero') noEvidenceCount += 1
     const effective = resolveEffectiveStatScore(row)
     if (effective === null) continue
 
@@ -252,7 +270,8 @@ export function computeAspectScoreStatCounts(rows = []) {
   return {
     atLegalMinCount,
     atLegalMaxCount,
-    zeroScoreCount
+    zeroScoreCount,
+    noEvidenceCount
   }
 }
 
@@ -282,6 +301,8 @@ export function filterScoreRows(rows, { filter = 'all', keyword = '' } = {}) {
     if (filter === 'pending' && row.isManualScored) return false
     if (filter === 'scored' && !row.isManualScored) return false
     if (filter === 'need_review' && !row.needReview) return false
+    if (filter === 'no_evidence_zero' && row.scoreStatus !== 'no_evidence_zero') return false
+    if (filter === 'ai_pending' && row.suggestedScore != null) return false
     if (filter === 'improvement_failed' && !row.improvementFailed) return false
     if (!text) return true
     const haystack = [

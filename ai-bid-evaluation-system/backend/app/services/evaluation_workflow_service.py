@@ -865,16 +865,17 @@ class EvaluationWorkflowService:
                 result["failed_count"] = improvement_progress.get(
                     "failed_count", result.get("failed_count")
                 )
-                result["failed_items"] = improvement_progress.get("failed_items") or result.get(
-                    "failed_items"
-                ) or []
+                result["failed_items"] = improvement_progress.get("failed_items", result.get("failed_items") or [])
                 result["status_by_score_item_id"] = improvement_progress.get(
                     "status_by_score_item_id"
                 ) or result.get("status_by_score_item_id") or {}
                 if improvement_progress.get("current_llm"):
                     result["llm_model"] = improvement_progress.get("current_llm")
-                if improvement_progress.get("failed_count"):
-                    result["partial_failure"] = True
+                if "failed_count" in improvement_progress:
+                    result["partial_failure"] = bool(improvement_progress["failed_count"])
+                    if not result["partial_failure"] and improvement_progress.get("status") == "completed":
+                        result.pop("error_detail", None)
+                        step["message"] = improvement_progress.get("message") or step.get("message")
                 step["result"] = result
                 break
         tender_ids, bid_ids = self._read_selected_file_ids(task)
@@ -2000,6 +2001,7 @@ class EvaluationWorkflowService:
         success_count = result.get("success_count") or 0
         failed_count = result.get("failed_count") or len(failed)
         pending_count = result.get("pending_count") or 0
+        no_evidence_count = result.get("no_evidence_count") or 0
         items = result.get("items") or []
         total = result.get("total") or len(items)
         # Prefer the model actually used during scoring if progress reported one.
@@ -2008,6 +2010,7 @@ class EvaluationWorkflowService:
             "status": "completed_with_failures" if failed else "completed",
             "phase": "ai_score",
             "pending_count": pending_count,
+            "no_evidence_count": no_evidence_count,
             "total": total,
             "completed": total,
             "success_count": success_count,
@@ -2025,8 +2028,12 @@ class EvaluationWorkflowService:
                 else f"生成AI评分结果 {len(items)} 项"
             ),
         }
-        if pending_count:
-            progress["message"] = f"已评分 {success_count} 项，失败 {failed_count} 项，待复核 {pending_count} 项"
+        if pending_count or no_evidence_count:
+            progress["message"] = (
+                f"已处理 {total} 项，模型计分 {success_count - no_evidence_count} 项，"
+                f"无有效证据计 0 分 {no_evidence_count} 项，待补评 {pending_count} 项"
+                + (f"，失败 {failed_count} 项" if failed_count else "")
+            )
         self._update_ai_score_progress(context.evaluation_task_id, progress)
         if failed:
             message = progress["message"]
@@ -2052,6 +2059,9 @@ class EvaluationWorkflowService:
             "message": message,
             "result": {
                 "score_count": len(items),
+                "success_count": success_count,
+                "no_evidence_count": no_evidence_count,
+                "pending_count": pending_count,
                 "ai_score_progress": progress,
                 "llm_model": progress["current_llm"],
             },
@@ -2170,9 +2180,8 @@ class EvaluationWorkflowService:
         db.commit()
 
         model_id = resolve_llm_model_id_from_selection(context.model_selection)
-        if not model_id:
-            raise ValueError("本次评标未绑定大语言模型，无法生成补强建议")
-        model_label = self._resolve_task_llm_display(context, model_id)
+        model_id = model_id or ""
+        model_label = self._resolve_task_llm_display(context, model_id) if model_id else "未绑定模型"
         max_workers = max(1, int(getattr(settings, "IMPROVEMENT_SUGGESTION_MAX_WORKERS", 2) or 2))
 
         logger.info(
@@ -2196,6 +2205,7 @@ class EvaluationWorkflowService:
             history_run_id=history_run.id,
             model_id=model_id,
             model_label=model_label,
+            compact=True,
         )
         initial_progress["status"] = "running"
         initial_progress["message"] = (

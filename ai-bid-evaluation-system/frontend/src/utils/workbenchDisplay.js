@@ -105,10 +105,11 @@ export const reviewStatusText = (status) => {
 export const scoreStatusText = (status) => {
   const map = {
     success: '评分完成',
+    no_evidence_zero: '未检出有效证据，按 0 分计',
     success_no_evidence: '未找到有效证据，建议人工复核',
     parse_failed: 'AI返回格式异常，建议人工复核',
     model_failed: 'AI模型调用异常，建议人工复核',
-    need_review: '需人工复核'
+    need_review: '待补评，请人工复核'
   }
   return map[status] || status || '-'
 }
@@ -116,6 +117,7 @@ export const scoreStatusText = (status) => {
 export const scoreStatusType = (status) => {
   const map = {
     success: 'success',
+    no_evidence_zero: 'warning',
     success_no_evidence: 'warning',
     parse_failed: 'warning',
     model_failed: 'warning',
@@ -167,6 +169,15 @@ export const workflowStatusType = (status) => {
 }
 
 const resolveStepDisplayStatus = (stepOrStatus) => {
+  if (stepOrStatus?.status === 'success') {
+    const result = stepOrStatus.result
+    if (stepOrStatus.key === 'ai_score' && result?.ai_score_progress?.pending_count > 0 &&
+        !result.ai_score_progress.failed_count) return 'needs_review'
+    const suggestions = result?.improvement_progress
+    if (stepOrStatus.key === 'improvement_suggestions' && suggestions?.status === 'incomplete') return 'incomplete'
+    if (stepOrStatus.key === 'improvement_suggestions' && suggestions?.failed_count > 0 &&
+        suggestions.covered_count > 0 && suggestions.covered_count === suggestions.total) return 'retry_model'
+  }
   if (typeof stepOrStatus === 'object' && stepOrStatus?.result?.partial_failure) {
     return 'partial_failure'
   }
@@ -180,6 +191,9 @@ export const stepStatusText = (stepOrStatus) => {
     running: '执行中',
     success: '成功',
     waiting_confirmation: '等待人工确认',
+    needs_review: '有待补评项',
+    retry_model: '模型可重试',
+    incomplete: '部分未生成',
     failed: '失败',
     partial_failure: '部分失败，需人工处理'
   }
@@ -193,6 +207,9 @@ export const stepStatusType = (stepOrStatus) => {
     running: 'primary',
     success: 'success',
     waiting_confirmation: 'warning',
+    needs_review: 'warning',
+    retry_model: 'warning',
+    incomplete: 'warning',
     failed: 'danger',
     partial_failure: 'warning'
   }
@@ -206,6 +223,9 @@ export const stepStatusClass = (stepOrStatus) => {
     running: 'step-running',
     success: 'step-success',
     waiting_confirmation: 'step-partial-failure',
+    needs_review: 'step-partial-failure',
+    retry_model: 'step-partial-failure',
+    incomplete: 'step-partial-failure',
     failed: 'step-failed',
     partial_failure: 'step-partial-failure'
   }

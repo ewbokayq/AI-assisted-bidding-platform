@@ -33,8 +33,10 @@ export const buildHistoryStepViewMeta = (view, step) => {
   if (view?.step_key === 'improvement_suggestions') {
     const progress = payload.improvement_progress || {}
     pushField('生成模型', payload.llm_model)
-    pushField('成功项', progress.success_count ?? payload.result?.success_count)
-    pushField('失败项', progress.failed_count ?? payload.result?.failed_count)
+    pushField('已有建议', progress.covered_count ?? payload.result?.covered_count)
+    pushField('模型生成', progress.success_count ?? payload.result?.success_count)
+    pushField('规则建议', progress.fallback_count ?? payload.result?.fallback_count)
+    pushField('模型失败', progress.failed_count ?? payload.result?.failed_count)
     pushField('总计', progress.total ?? payload.result?.total)
   }
   if (view?.step_key === 'generate_report') {

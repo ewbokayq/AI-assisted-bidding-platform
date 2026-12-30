@@ -47,11 +47,11 @@
         <span class="stat-value">{{ scoreStatCounts.atLegalMaxCount }}项</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">未找到证据</span>
-        <span class="stat-value">{{ scoreStatCounts.zeroScoreCount }}项</span>
+        <span class="stat-label">无有效证据计 0 分</span>
+        <span class="stat-value">{{ scoreStatCounts.noEvidenceCount }}项</span>
       </div>
       <div class="stat-card progress-card">
-        <span class="stat-label">完成率</span>
+        <span class="stat-label">人工评分进度</span>
         <div class="progress-row">
           <el-progress
             :percentage="Number(activeStats?.completion_rate || 0)"

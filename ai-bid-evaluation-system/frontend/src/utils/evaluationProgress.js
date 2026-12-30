@@ -33,6 +33,22 @@ export function extractAiScoreProgress(task, step = null) {
   )
 }
 
+// Never infer a model score from a processed row. Older runs did not distinguish rule-based zeroes.
+export function summarizeScoring(progress) {
+  if (!progress) return null
+  const zeroCount = progress.no_evidence_count
+  const scored = progress.success_count
+  const pending = Number(progress.pending_count || 0)
+  const failed = Number(progress.failed_count || 0)
+  return {
+    ...progress,
+    modelCount: scored == null || zeroCount == null ? null : Math.max(0, Number(scored) - Number(zeroCount)),
+    pending,
+    failed,
+    incomplete: pending > 0 || failed > 0
+  }
+}
+
 export function extractImprovementProgress(task, step = null) {
   const nested = pickBetterProgress(
     step?.result?.improvement_progress,
@@ -54,6 +70,8 @@ export function extractImprovementProgress(task, step = null) {
       total,
       success_count: success,
       failed_count: failed,
+      covered_count: step.result.covered_count,
+      fallback_count: step.result.fallback_count,
       processed,
       completed: processed,
       percent: total ? Math.min(100, Math.round((processed / total) * 100)) : 0,
@@ -168,10 +186,9 @@ export function mergeExecutionProgressViews(baseView, overlayView, { preferOverl
             step.result?.status_by_score_item_id ||
             {},
           llm_model: imp.current_llm || overlayStep?.result?.llm_model || step.result?.llm_model,
-          partial_failure:
-            Boolean(imp.partial_failure) ||
-            Number(imp.failed_count || 0) > 0 ||
-            Boolean(step.result?.partial_failure)
+          partial_failure: imp.failed_count != null
+            ? Number(imp.failed_count) > 0
+            : Boolean(imp.partial_failure ?? step.result?.partial_failure)
         }
       }
     }

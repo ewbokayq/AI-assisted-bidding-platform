@@ -117,9 +117,9 @@ const EVALUATION_STEP_DESCRIPTIONS = {
   extract_score_rules: '从招标文件中提取评分细则。',
   vector_index: '将投标文件内容转为可检索语义向量。',
   reranker_search: '筛选最相关的投标证据。',
-  ai_score: '根据评分规则和证据生成建议分。',
+  ai_score: '按规则和证据评分，未检出有效证据计 0 分。',
   generate_report: '导出Excel评分表和Word评标报告。',
-  improvement_suggestions: '基于评分规则、证据与AI评分结果，自动生成投标文件补强建议。'
+  improvement_suggestions: '逐项生成建议，覆盖零分项和待补评项。'
 }
 
 const EVALUATION_FLOW_STEPS = [
@@ -1973,11 +1973,11 @@ export function useProjectWorkbench(projectId, options = {}) {
       const failedCount = failedItems.length
       const pendingCount = result.data?.pending_count || 0
       if (pendingCount > 0) {
-        ElMessage.warning('待复核 ' + pendingCount + ' 项，评分失败 ' + failedCount + ' 项，请人工核对')
+        ElMessage.warning(`待补评 ${pendingCount} 项${failedCount ? '，评分失败 ' + failedCount + ' 项' : ''}，请人工核对`)
       } else if (failedCount > 0) {
         const successCount = result.data?.success_count ?? (result.data?.total || 0) - failedCount
         ElMessage.warning(
-          `部分失败，需人工处理：成功 ${successCount} 项，失败 ${failedCount} 项。可点击「查看失败明细」查看详情。`
+          `已计分 ${successCount} 项，失败 ${failedCount} 项。请在「评分结果」核对原因。`
         )
       } else {
         ElMessage.success(`AI评分完成，共 ${result.data?.total || 0} 项`)
@@ -3579,6 +3579,8 @@ export function useProjectWorkbench(projectId, options = {}) {
         total,
         success_count: successCount,
         failed_count: failedCount,
+        covered_count: progress?.covered_count,
+        fallback_count: progress?.fallback_count,
         pending_count: pendingCount,
         failed_items: sorted,
         detail_retained: detailRetained,

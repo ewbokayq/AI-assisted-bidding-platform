@@ -3,6 +3,8 @@ from decimal import Decimal, InvalidOperation
 
 FAILED = frozenset({"failed", "error", "parse_failed", "model_failed", "invalid_score"})
 PENDING = frozenset({"pending", "need_review", "pending_review", "success_no_evidence", "no_evidence"})
+# Legacy no-evidence records used 0 as a database placeholder. Only new, explicit zeros count.
+NO_EVIDENCE_ZERO = "no_evidence_zero"
 
 
 def finite_decimal(value):
@@ -15,16 +17,17 @@ def finite_decimal(value):
     return number if number.is_finite() else None
 
 
-def validate_prediction(payload, lower, upper, allowed):
+def validate_prediction(payload, lower, upper, allowed=None):
+    """Model suggestions are continuous within the range. Manual grading retains its bands."""
     if not isinstance(payload, dict):
         raise ValueError("模型未返回评分对象")
     score = finite_decimal(payload.get("suggested_score"))
     if score is None:
         raise ValueError("模型未提供有效的建议分")
-    if not lower <= score <= upper or (allowed and score not in allowed):
-        raise ValueError("建议分超出范围或不符合评分档位")
-    if score != score.quantize(Decimal("0.01")):
-        raise ValueError("建议分超出数据库支持的两位小数精度")
+    if not lower <= score <= upper:
+        raise ValueError(f"建议分超出范围，必须在 {lower} 至 {upper} 分之间")
+    if score != score.quantize(Decimal("0.1")):
+        raise ValueError("建议分最多保留一位小数，请根据证据重新确定分值")
     return score
 
 

@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.services.score_policy import classify
+from app.services.score_policy import NO_EVIDENCE_ZERO, classify
 from app.models.evaluation_history_run import EvaluationHistoryRun
 from app.models.history_improvement_suggestion import HistoryImprovementSuggestion
 from app.models.project import Project
@@ -32,7 +32,8 @@ SYSTEM_PROMPT = """你是公司内部投标文件完善顾问。根据给定的�
 2. 不得编造不存在的评分项或补强建议。
 3. 不得输出中标概率、正式通过、必然中标等无依据结论。
 4. 不得输出证据原文、页码、切片ID、Reranker、向量检索等技术字段。
-5. 只输出一个 JSON 对象，不要 Markdown。
+5. 未计分项仅提示复核，不能推算得分或失分。未检索到证据的零分项须提示复查原文，不能断言材料缺失。
+6. 只输出一个 JSON 对象，不要 Markdown。
 """
 
 
@@ -69,7 +70,7 @@ class EvaluationReportService:
                 "history_run_id": history_run_id,
                 "report": None,
             }
-        report = self._read_saved_report(run)
+        report = self._read_saved_report(run, db)
         if report and report.get("schema_version") != REPORT_SCHEMA_VERSION:
             report = None
         if report and report.get("status") == "completed":
@@ -101,7 +102,7 @@ class EvaluationReportService:
         force: bool = False,
     ) -> dict[str, Any]:
         run = self._get_run(db, project_id, history_run_id)
-        existing = self._read_saved_report(run)
+        existing = self._read_saved_report(run, db)
         if (
             not force
             and existing
@@ -112,7 +113,7 @@ class EvaluationReportService:
 
         lock = _lock_for(history_run_id)
         if not lock.acquire(blocking=False):
-            current = self._read_saved_report(run) or existing
+            current = self._read_saved_report(run, db) or existing
             return {
                 "status": "generating",
                 "history_run_id": history_run_id,
@@ -122,7 +123,7 @@ class EvaluationReportService:
         try:
             # Re-check after acquiring lock.
             db.refresh(run)
-            existing = self._read_saved_report(run)
+            existing = self._read_saved_report(run, db)
             if (
                 not force
                 and existing
@@ -213,7 +214,8 @@ class EvaluationReportService:
         totals_consistent = abs(dim_ai - ai_total) <= Decimal("0.05") if dimensions else True
 
         major_issues = self._build_major_issues(scored)
-        improvements = self._build_improvements(db, run.id, scored, major_issues)
+        improvements = self._build_improvements(db, run.id, leaves)
+        no_evidence_count = sum(row["no_evidence_zero"] for row in scored)
 
         integrity = {
             "leaf_item_count": len(leaves),
@@ -226,6 +228,8 @@ class EvaluationReportService:
         }
         if not integrity["is_complete"]:
             integrity["notes"].append("部分评分项尚未完成或失败，总分仅统计已成功评分项。")
+        if no_evidence_count:
+            integrity["notes"].append(f"有 {no_evidence_count} 项未检索到有效证据，已按约定计 0 分，请复查投标原文。")
         if dimensions and not totals_consistent:
             integrity["notes"].append("各维度得分加总与总分存在差异，请核对评分树结构。")
 
@@ -253,6 +257,7 @@ class EvaluationReportService:
                 "all_leaf_max_total": _f2(all_max),
                 "score_rate": score_rate,
                 "scored_item_count": len(scored),
+                "no_evidence_count": no_evidence_count,
                 "failed_item_count": len(failed),
                 "pending_item_count": len(pending),
                 "loss_item_count": len([r for r in scored if r["loss"] > Decimal("0.009")]),
@@ -290,6 +295,7 @@ class EvaluationReportService:
             if int(item.get("score_item_id") or 0)
         }
         rows: list[dict] = []
+        seen: set[int] = set()
 
         def walk(nodes: list[dict], dimension: str):
             for node in nodes or []:
@@ -298,12 +304,15 @@ class EvaluationReportService:
                 if children:
                     walk(children, dimension or title or "未分类")
                     continue
-                score_item_id = int(node.get("score_item_id") or 0)
-                if not score_item_id and node.get("node_type") == "category":
+                embedded = node.get("ai_score_result") or {}
+                score_item_id = int(node.get("score_item_id") or embedded.get("score_item_id") or 0)
+                if score_item_id and score_item_id in seen:
                     continue
-                result = node.get("ai_score_result") or by_id.get(score_item_id) or {}
-                if not score_item_id and not result:
+                if not score_item_id and (not embedded or node.get("node_type") == "category"):
                     continue
+                if score_item_id:
+                    seen.add(score_item_id)
+                result = embedded if "suggested_score" in embedded else by_id.get(score_item_id, embedded)
                 max_score = _dec(result.get("max_score", node.get("max_score")))
                 score_status, ai_score = classify(result)
                 loss = max(Decimal("0"), max_score - ai_score) if ai_score is not None else None
@@ -311,18 +320,20 @@ class EvaluationReportService:
                 reviewed = (result.get("review_status") or "") in {"adjusted", "confirmed"}
                 rows.append(
                     {
-                        "score_item_id": score_item_id or int(result.get("score_item_id") or 0),
+                        "score_item_id": score_item_id,
                         "dimension": dimension or title or "未分类",
                         "item_name": (result.get("item_name") or title or "未命名评分项").strip(),
                         "category": (result.get("category") or dimension or "").strip(),
                         "rule_brief": self._brief_text(
-                            result.get("source_text") or node.get("source_text") or node.get("rule_text") or ""
+                            result.get("source_text") or node.get("score_rule") or node.get("source_text")
+                            or node.get("rule_text") or ""
                         ),
                         "max_score": max_score,
                         "ai_score": ai_score,
                         "loss": loss,
                         "score_reason": self._sanitize_reason(result.get("score_reason") or ""),
                         "score_status": score_status,
+                        "no_evidence_zero": result.get("score_status") == NO_EVIDENCE_ZERO and ai_score == 0,
                         "manual_score": _dec(manual) if manual is not None else None,
                         "is_manual_scored": bool(result.get("is_manual_scored") or (reviewed and manual is not None)),
                         "needs_improvement": bool(loss and loss > Decimal("0.009")),
@@ -337,28 +348,11 @@ class EvaluationReportService:
             else:
                 walk([top], top_title)
 
-        if not rows and score_results:
-            for result in score_results:
-                max_score = _dec(result.get("max_score"))
-                score_status, ai_score = classify(result)
-                loss = max(Decimal("0"), max_score - ai_score) if ai_score is not None else None
-                rows.append(
-                    {
-                        "score_item_id": int(result.get("score_item_id") or 0),
-                        "dimension": (result.get("category") or result.get("aspect_name") or "未分类").strip(),
-                        "item_name": (result.get("item_name") or "未命名评分项").strip(),
-                        "category": (result.get("category") or "").strip(),
-                        "rule_brief": self._brief_text(result.get("source_text") or ""),
-                        "max_score": max_score,
-                        "ai_score": ai_score,
-                        "loss": loss,
-                        "score_reason": self._sanitize_reason(result.get("score_reason") or ""),
-                        "score_status": score_status,
-                        "manual_score": _dec(result.get("final_score")) if result.get("final_score") is not None else None,
-                        "is_manual_scored": bool(result.get("is_manual_scored")),
-                        "needs_improvement": bool(loss and loss > Decimal("0.009")),
-                    }
-                )
+        # A partially materialized tree must not hide scores or their suggestions.
+        for result in score_results:
+            if int(result.get("score_item_id") or 0) not in seen:
+                dimension = result.get("category") or result.get("aspect_name") or "未分类"
+                walk([{"ai_score_result": result}], dimension.strip())
         return rows
 
     def _build_dimensions(self, score_tree: list[dict], leaves: list[dict]) -> list[dict]:
@@ -409,78 +403,81 @@ class EvaluationReportService:
         return output
 
     def _build_improvements(
-        self,
-        db: Session,
-        history_run_id: int,
-        scored: list[dict],
-        major_issues: list[dict],
+        self, db: Session, history_run_id: int, items: list[dict]
     ) -> list[dict]:
+        """Show one suggestion per scoring item, independently of whether it has a score."""
         rows = (
             db.query(HistoryImprovementSuggestion)
             .filter(HistoryImprovementSuggestion.history_run_id == history_run_id)
             .all()
         )
         by_item = {int(r.score_item_id): r for r in rows}
-        loss_by_item = {int(i["score_item_id"]): _dec(i["loss"]) for i in scored if i.get("score_item_id")}
-        dim_by_item = {int(i["score_item_id"]): i["dimension"] for i in scored if i.get("score_item_id")}
-        name_by_item = {int(i["score_item_id"]): i["item_name"] for i in scored if i.get("score_item_id")}
-        issue_ids = {int(i["score_item_id"]) for i in major_issues}
+
+        def text(values):
+            if isinstance(values, list):
+                return "；".join(str(v).strip() for v in values if v)
+            return str(values or "").strip()
 
         improvements = []
-        for score_item_id, loss in sorted(loss_by_item.items(), key=lambda kv: (-float(kv[1]), kv[0])):
-            if loss <= Decimal("0.009") and score_item_id not in issue_ids:
-                continue
-            suggestion_row = by_item.get(score_item_id)
-            priority = "高" if loss >= Decimal("3") else ("中" if loss >= Decimal("1") else "低")
-            payload = {}
-            status = "missing"
-            if suggestion_row:
-                status = suggestion_row.status or "idle"
-                if suggestion_row.suggestion_json:
-                    try:
-                        payload = json.loads(suggestion_row.suggestion_json)
-                    except (TypeError, json.JSONDecodeError):
-                        payload = {}
-            problem = ""
-            actions = ""
-            if status == "completed" and isinstance(payload, dict):
-                problem = str(
-                    payload.get("problem_summary")
-                    or payload.get("current_gap")
-                    or payload.get("gap")
-                    or payload.get("issue")
-                    or ""
-                ).strip()
-                measures = payload.get("actions") or payload.get("measures") or payload.get("suggestions") or []
-                if isinstance(measures, list):
-                    actions = "；".join(str(m).strip() for m in measures if str(m).strip())
-                else:
-                    actions = str(measures or payload.get("suggestion") or "").strip()
-            elif status == "failed":
-                problem = "补强建议生成失败"
-                actions = "请在评分结果预览中查看失败原因并重试。"
-            elif status in {"generating", "idle", "missing"}:
-                problem = major_issues and next(
-                    (i["main_reason"] for i in major_issues if int(i["score_item_id"]) == score_item_id),
-                    "存在失分，补强建议尚未生成",
-                ) or "存在失分，补强建议尚未生成"
-                actions = "补强建议尚未生成" if status != "completed" else actions
-
-            improvements.append(
-                {
-                    "priority": priority,
-                    "dimension": dim_by_item.get(score_item_id, "未分类"),
-                    "item_name": name_by_item.get(score_item_id, f"评分项#{score_item_id}"),
-                    "score_item_id": score_item_id,
-                    "loss": _f2(loss),
-                    "problem": problem or "存在失分",
-                    "actions": actions or "请结合评分要求完善投标响应材料（不得虚构业绩或参数）。",
-                    "suggestion_status": status if suggestion_row else "missing",
-                }
+        for item in items:
+            score_item_id = item["score_item_id"]
+            loss = _dec(item["loss"]) if item.get("loss") is not None else None
+            if loss is None:
+                priority = "待复核"
+            else:
+                priority = "高" if loss >= 3 else ("中" if loss >= 1 else "低")
+            row = by_item.get(score_item_id)
+            status = row.status if row else "missing"
+            payload = evaluation_history_service._load_json(row.suggestion_json, {}) if row else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            source = payload.get("generation_source") or ("llm" if payload else None)
+            # V2 uses action_items. Older saved analyses use actions or measures.
+            problem = text(
+                payload.get("shortcomings") or payload.get("possible_score_loss_reasons")
+                or payload.get("problem_summary") or payload.get("current_gap")
+                or payload.get("gap") or payload.get("issue") or item.get("score_reason")
             )
-        # Keep top actionable items
-        improvements.sort(key=lambda x: ({"高": 0, "中": 1, "低": 2}.get(x["priority"], 9), -float(x["loss"])))
-        return improvements[:20]
+            actions = text(
+                payload.get("action_items") or payload.get("actions") or payload.get("measures")
+                or payload.get("suggestions") or payload.get("suggestion")
+                or payload.get("required_materials") or payload.get("verification_notes")
+            )
+            if item.get("no_evidence_zero"):
+                problem = "未检索到有效证据，按约定计 0 分，请复查投标原文。"
+            elif loss is None:
+                problem = "该项尚未计分，请复核评分依据。" + problem
+            elif not problem:
+                problem = "请核实失分原因。" if loss else "本项未失分，请保留证明材料。"
+
+            if not actions:
+                focus = item.get("rule_brief") or item["item_name"]
+                actions = f"请按「{focus}」核对响应内容，标明证明材料位置，缺漏时补充真实材料。"
+                source = "rule_fallback"
+            if source == "rule_fallback":
+                label = {"failed": "规则建议，待重试", "generating": "规则建议，生成中"}.get(status, "规则建议")
+            elif status == "completed":
+                label = "模型已生成"
+            elif status == "failed":
+                label = "沿用上次建议，待重试"
+            else:
+                label = "生成中" if status == "generating" else "待生成"
+
+            improvements.append({
+                "priority": priority,
+                "dimension": item["dimension"],
+                "item_name": item["item_name"],
+                "score_item_id": score_item_id,
+                "loss": _f2(loss) if loss is not None else None,
+                "problem": problem,
+                "actions": actions,
+                "generation_source": source,
+                "suggestion_status": status,
+                "suggestion_status_label": label,
+            })
+        order = {"高": 0, "待复核": 1, "中": 2, "低": 3}
+        improvements.sort(key=lambda item: (order[item["priority"]], -(item["loss"] or 0)))
+        return improvements
 
     def _generate_narrative(self, model_id: str, deterministic: dict[str, Any]) -> dict[str, Any]:
         if not model_id:
@@ -503,6 +500,7 @@ class EvaluationReportService:
             "improvement_priorities": [
                 {
                     "priority": i["priority"],
+                    "suggestion_source": i["suggestion_status_label"],
                     "item_name": i["item_name"],
                     "problem": i["problem"],
                     "actions": i["actions"],
@@ -612,10 +610,16 @@ class EvaluationReportService:
             raise ValueError("历史评标执行不存在或不属于当前项目")
         return run
 
-    def _read_saved_report(self, run: EvaluationHistoryRun) -> dict | None:
+    def _read_saved_report(self, run: EvaluationHistoryRun, db: Session) -> dict | None:
         snapshot = evaluation_history_service._load_json(run.results_snapshot_json, {})
         report = snapshot.get("ai_report") if isinstance(snapshot, dict) else None
-        return report if isinstance(report, dict) else None
+        if not isinstance(report, dict):
+            return None
+        # Suggestions may have been retried since the frozen scores and narrative were saved.
+        det = report.get("deterministic") or {}
+        if report.get("schema_version") == REPORT_SCHEMA_VERSION and det.get("score_items"):
+            det["improvement_priorities"] = self._build_improvements(db, run.id, det["score_items"])
+        return report
 
     def _save_report(self, db: Session, run: EvaluationHistoryRun, report: dict) -> None:
         snapshot = evaluation_history_service._load_json(run.results_snapshot_json, {})

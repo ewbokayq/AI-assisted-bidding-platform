@@ -14,6 +14,7 @@ from app.services.excel_score_hierarchy import (
     parse_score_bounds,
     parse_score_policy,
     refine_score_items,
+    score_column_bounds,
     strip_score_annotation,
 )
 from app.services.header_mapping_engine import header_mapping_engine
@@ -398,7 +399,7 @@ class ExcelStructureParser:
                 row_cells=row_cells,
             )
         # Category annotations are reference only. Leaf bounds come from the score/rule cells.
-        bounds = parse_score_bounds(score_raw) or parse_score_bounds(rule_text)
+        bounds = score_column_bounds(score_raw, rule_text)
         if bounds is None and item_name and strip_score_annotation(item_name) == item_name:
             bounds = parse_score_bounds(item_name)
         max_score = float(bounds[1]) if bounds else self._parse_max_score(score_raw, rule_text)

@@ -3,7 +3,7 @@
     <div class="section-head">
       <div class="section-title-row">
         <el-icon class="title-icon"><Opportunity /></el-icon>
-        <div class="section-title">AI 投标文件补强建议</div>
+        <div class="section-title">{{ hasRuleSuggestion ? '投标文件补强建议 · 依据评分规则' : 'AI 投标文件补强建议' }}</div>
       </div>
       <div class="head-actions">
         <el-button
@@ -23,7 +23,7 @@
           :disabled="isGenerating || !selectedModelId"
           @click="handleGenerate"
         >
-          重新生成
+          {{ hasRuleSuggestion ? '重试模型' : '重新生成' }}
         </el-button>
       </div>
     </div>
@@ -49,7 +49,7 @@
       <div v-if="scoringModelLabel" class="meta-chip muted">
         原 AI 评分模型：{{ scoringModelLabel }}
       </div>
-      <div v-if="actualModelLabel" class="meta-chip">
+      <div v-if="actualModelLabel && !hasRuleSuggestion" class="meta-chip">
         实际调用：{{ actualModelLabel }}
       </div>
       <div v-if="generatedAtText" class="meta-chip muted">
@@ -61,13 +61,17 @@
       分析依据：{{ analysisBasisText }}
     </div>
 
-    <div v-if="status === 'generating'" class="state-box generating">
+    <div v-if="!payload && loading" class="state-box">正在加载该项补强建议…</div>
+    <div v-else-if="!payload" class="state-box">
+      暂时无法加载该项建议。<el-button link type="primary" @click="loadSuggestion({ silent: false })">重新加载</el-button>
+    </div>
+    <div v-else-if="status === 'generating'" class="state-box generating">
       正在使用 {{ selectedModelLabel || '所选模型' }} 分析当前评分项……
       <span v-if="hasCompletedContent">（生成完成前仍显示上一版建议）</span>
     </div>
 
     <div v-else-if="!hasCompletedContent && status !== 'failed'" class="state-box empty">
-      <div>该评分项尚未生成 AI 投标文件补强建议。新一键评标会自动生成；旧历史可在此手动生成。</div>
+      <div>该评分项尚未生成补强建议。可在此单独生成。</div>
       <el-button
         type="primary"
         class="generate-btn"
@@ -114,21 +118,24 @@
         :closable="false"
         show-icon
         class="keep-alert"
-        :title="`本评分项AI补强建议重新生成失败，已保留上一版建议。${errorMessage || ''}`"
+        :title="hasRuleSuggestion
+          ? '模型未能生成可用建议。下方是依据评分规则整理的核对清单，可重试模型。'
+          : '模型重新生成失败，已保留上一版建议。'"
       />
-      <ImprovementFailureDiagnosisPanel
-        v-if="status === 'failed' && hasCompletedContent"
-        :diagnosis="failureDiagnosis"
-        :summary="diagnosisSummary"
-        :fallback-message="errorMessage"
-        :fallback-category-label="errorCategoryLabel"
-        :model-label="actualModelLabel || selectedModelLabel"
-        :prompt-version="suggestion?.prompt_version || ''"
-        :request-id="suggestion?.request_id || ''"
-        :item-name="String(scoreItemId || '')"
-        :failed-at="suggestion?.update_time || suggestion?.generated_at || ''"
-        :default-expanded="true"
-      />
+      <details v-if="status === 'failed' && hasCompletedContent">
+        <summary>查看模型失败原因</summary>
+        <ImprovementFailureDiagnosisPanel
+          :diagnosis="failureDiagnosis"
+          :summary="diagnosisSummary"
+          :fallback-message="errorMessage"
+          :fallback-category-label="errorCategoryLabel"
+          :model-label="actualModelLabel || selectedModelLabel"
+          :prompt-version="suggestion?.prompt_version || ''"
+          :request-id="suggestion?.request_id || ''"
+          :item-name="String(scoreItemId || '')"
+          :failed-at="suggestion?.update_time || suggestion?.generated_at || ''"
+        />
+      </details>
 
       <div class="status-pill" :class="statusClass">
         {{ statusLabel }}
@@ -326,6 +333,9 @@ const expanded = reactive({
 
 const suggestion = computed(() => payload.value?.suggestion || null)
 const suggestionContent = computed(() => suggestion.value?.suggestion || null)
+const hasRuleSuggestion = computed(() =>
+  (suggestion.value?.generation_source || suggestionContent.value?.generation_source) === 'rule_fallback'
+)
 const status = computed(() => suggestion.value?.status || 'idle')
 const isGenerating = computed(() => generating.value || status.value === 'generating')
 const hasCompletedContent = computed(() => Boolean(suggestion.value?.has_completed_content))
@@ -388,6 +398,7 @@ const generatedAtText = computed(() => {
 })
 
 const analysisBasisText = computed(() => {
+  if (hasRuleSuggestion.value) return '招标评分规则与本项评审记录'
   const basis = suggestion.value?.analysis_basis
   if (!basis || typeof basis !== 'object') return ''
   const parts = []
@@ -545,8 +556,8 @@ function buildCopyText() {
   const content = suggestionContent.value
   if (!content) return ''
   const lines = [
-    'AI投标文件补强建议',
-    `生成模型：${actualModelLabel.value || selectedModelLabel.value}`,
+    hasRuleSuggestion.value ? '投标文件补强建议（依据评分规则整理，模型未生成可用建议）' : 'AI 投标文件补强建议',
+    hasRuleSuggestion.value ? '' : `生成模型：${actualModelLabel.value || selectedModelLabel.value}`,
     generatedAtText.value ? `生成时间：${generatedAtText.value}` : '',
     analysisBasisText.value ? `分析依据：${analysisBasisText.value}` : '',
     statusLabel.value ? `结论：${statusLabel.value}` : '',
@@ -599,6 +610,7 @@ watch(
   () => {
     stopPolling()
     generating.value = false
+    payload.value = null
     expanded.satisfied = false
     expanded.shortcomings = false
     expanded.actions = false
@@ -616,11 +628,13 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  activeRequestKey.value = ''
   stopPolling()
 })
 </script>
 
 <style scoped>
+summary { cursor: pointer; color: var(--wb-muted); font-size: 13px; margin-block: 8px; }
 .improvement-section {
   margin-bottom: 18px;
   padding: 14px 14px 12px;

@@ -68,7 +68,8 @@
           class="report-alert"
           title="评分尚不完整"
         >
-          评分失败 {{ summary.failed_item_count || 0 }} 项，待复核 {{ summary.pending_item_count || 0 }} 项。
+          <span v-if="summary.failed_item_count">评分失败 {{ summary.failed_item_count }} 项。</span>
+          <span v-if="summary.pending_item_count">待补评 {{ summary.pending_item_count }} 项。</span>
           得分和满分仅统计已评分项。
         </el-alert>
         <section class="report-hero card-block">
@@ -90,6 +91,9 @@
               <div class="metric-value">{{ summary.focus_improvement_count ?? 0 }}</div>
             </div>
           </div>
+          <p v-if="summary.no_evidence_count" class="hero-summary">
+            有 {{ summary.no_evidence_count }} 项因未检出有效证据按 0 分计入得分，请核对投标原文及附件。
+          </p>
           <div class="hero-meta">
             <div>招标文件：{{ joinNames(meta.tender_filenames) }}</div>
             <div>投标文件：{{ joinNames(meta.bid_filenames) }}</div>
@@ -138,7 +142,7 @@
         </section>
 
         <section class="card-block">
-          <h3>重点改进建议</h3>
+          <h3>逐项补强建议（{{ deterministic.improvement_priorities?.length || 0 }} 项）</h3>
           <el-table
             :data="deterministic.improvement_priorities || []"
             border
@@ -149,10 +153,14 @@
             <el-table-column prop="priority" label="优先级" width="80" />
             <el-table-column prop="dimension" label="维度" min-width="120" />
             <el-table-column prop="item_name" label="评分项" min-width="160" />
-            <el-table-column prop="problem" label="主要问题" min-width="200" />
+            <el-table-column prop="problem" label="评审情况" min-width="200" />
             <el-table-column prop="actions" label="建议措施" min-width="260" />
-            <el-table-column prop="loss" label="失分" width="80" />
-            <el-table-column prop="suggestion_status" label="补强状态" width="110" />
+            <el-table-column prop="loss" label="失分" width="80">
+              <template #default="{ row }">{{ row.loss ?? '待复核' }}</template>
+            </el-table-column>
+            <el-table-column prop="suggestion_status" label="补强状态" min-width="140">
+              <template #default="{ row }">{{ row.suggestion_status_label || row.suggestion_status }}</template>
+            </el-table-column>
           </el-table>
         </section>
 

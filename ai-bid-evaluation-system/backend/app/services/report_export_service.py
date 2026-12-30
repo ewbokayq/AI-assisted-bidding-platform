@@ -181,6 +181,7 @@ class ReportExportService:
             ("满分（已评分项）", summary.get("max_total")),
             ("得分率(%)", summary.get("score_rate")),
             ("已评分项数", summary.get("scored_item_count")),
+            ("其中未检索到有效证据计0分", summary.get("no_evidence_count", 0)),
             ("评分失败项数", summary.get("failed_item_count")),
             ("待复核项数", summary.get("pending_item_count")),
             ("失分项数", summary.get("loss_item_count")),
@@ -255,7 +256,13 @@ class ReportExportService:
         for idx, row in enumerate(det.get("score_items") or [], start=1):
             sid = int(row.get("score_item_id") or 0)
             imp = improvements.get(sid) or {}
-            status_map = {"scored": "已评分", "failed": "评分失败", "pending": "未评分"}
+            status_map = {"scored": "已评分", "failed": "评分失败", "pending": "待复核"}
+            status_label = status_map.get(row.get("score_status"), row.get("score_status"))
+            if row.get("no_evidence_zero"):
+                status_label = "未检索到有效证据，计0分"
+            action = imp.get("actions") or ""
+            if imp.get("generation_source") == "rule_fallback":
+                action = "【规则建议】" + action
             sheet.append(
                 [
                     idx,
@@ -266,9 +273,9 @@ class ReportExportService:
                     row.get("ai_score") if row.get("ai_score") is not None else "",
                     row.get("loss") if row.get("loss") is not None else "",
                     row.get("score_reason"),
-                    "是" if row.get("needs_improvement") else "否",
-                    imp.get("actions") or "",
-                    status_map.get(row.get("score_status"), row.get("score_status")),
+                    "待复核" if row.get("loss") is None else ("是" if row.get("needs_improvement") else "否"),
+                    action,
+                    status_label,
                     row.get("manual_score") if row.get("is_manual_scored") else "",
                 ]
             )
@@ -277,7 +284,7 @@ class ReportExportService:
                 cell.font = body_font
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
                 cell.border = thin
-        widths = [8, 16, 22, 36, 10, 10, 10, 36, 12, 36, 12, 10]
+        widths = [8, 16, 22, 36, 10, 10, 10, 36, 12, 36, 22, 10]
         for idx, width in enumerate(widths, start=1):
             sheet.column_dimensions[get_column_letter(idx)].width = width
         sheet.freeze_panes = "A2"
@@ -294,7 +301,7 @@ class ReportExportService:
             top=Side(style="thin", color="D0D7DE"),
             bottom=Side(style="thin", color="D0D7DE"),
         )
-        headers = ["序号", "优先级", "评审维度", "评分项", "主要问题", "建议改进措施", "对应失分", "补强建议状态"]
+        headers = ["序号", "优先级", "评审维度", "评分项", "评审情况", "建议改进措施", "对应失分", "补强建议状态"]
         sheet.append(headers)
         for cell in sheet[1]:
             cell.font = header_font
@@ -310,7 +317,7 @@ class ReportExportService:
                     item.get("problem"),
                     item.get("actions"),
                     item.get("loss"),
-                    item.get("suggestion_status"),
+                    item.get("suggestion_status_label") or item.get("suggestion_status"),
                 ]
             )
         for row in sheet.iter_rows(min_row=2, max_row=sheet.max_row):
@@ -429,7 +436,7 @@ class ReportExportService:
                 )
                 document.add_paragraph(f"主要失分原因：{issue.get('main_reason') or '信息不足'}")
 
-        document.add_heading("第四章　重点改进建议", level=1)
+        document.add_heading("第四章　逐项补强建议", level=1)
         improvements = det.get("improvement_priorities") or []
         if not improvements:
             document.add_paragraph("暂无重点改进清单。")
@@ -439,11 +446,11 @@ class ReportExportService:
                     f"{idx}. [{item.get('priority')}] {item.get('item_name')}",
                     level=2,
                 )
-                document.add_paragraph(f"问题：{item.get('problem') or '-'}")
+                document.add_paragraph(f"评审情况：{item.get('problem') or '-'}")
                 document.add_paragraph(f"建议措施：{item.get('actions') or '-'}")
-                document.add_paragraph(
-                    f"对应失分：{item.get('loss')}　补强建议状态：{item.get('suggestion_status')}"
-                )
+                loss = item.get("loss")
+                status = item.get("suggestion_status_label") or item.get("suggestion_status")
+                document.add_paragraph(f"对应失分：{loss if loss is not None else '待复核'}　补强建议状态：{status}")
 
         document.add_heading("第五章　综合评价与后续建议", level=1)
         document.add_paragraph(f"整体表现：{assessment.get('overall_performance') or '-'}")

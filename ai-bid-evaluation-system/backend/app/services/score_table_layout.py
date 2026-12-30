@@ -1,11 +1,10 @@
 """Normalize physical Word/PDF tables while keeping original row and page references."""
 
 import re
-from decimal import Decimal
 
 from openpyxl.utils.cell import range_boundaries
 
-from app.services.excel_score_hierarchy import column_role, is_summary_label, parse_score_bounds
+from app.services.excel_score_hierarchy import column_role, is_summary_label, score_column_bounds
 
 
 HIERARCHY_WORDS = ("项目", "分类", "类别", "因素", "维度", "指标", "一级", "二级", "三级")
@@ -178,13 +177,13 @@ def direct_rule(table: dict, row: dict) -> dict | None:
         return None
     values = [cell["value"] for cell in row["cells"]]
     score = re.sub(r"\s+", "", values[roles.index("score")])
-    if re.fullmatch(r"\d+(?:\.\d+)?分?", score):
-        lower, upper = Decimal(0), Decimal(score.rstrip("分"))
-    elif re.fullmatch(r"-?\d+(?:\.\d+)?[-~～—至到]-?\d+(?:\.\d+)?分?", score):
-        lower, upper = parse_score_bounds(score)
-    else:
+    if not re.fullmatch(r"(?:-?\d+(?:\.\d+)?分?[-~～—至到])?-?\d+(?:\.\d+)?分?", score):
         return None
     criteria = [v for v, r in zip(values, roles) if r == "content" and v]
+    bounds = score_column_bounds(score, "；".join(criteria))
+    if not bounds:
+        return None
+    lower, upper = bounds
     if not criteria or upper < 0 or upper == lower == 0:
         return None
     labels = []
