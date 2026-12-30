@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -30,6 +30,19 @@ def _project_out(project, has_history=False, *, archive=False):
     return result.model_dump(mode="json")
 
 
+def _add_file_counts(db: Session, projects: list[dict]) -> None:
+    # Count only the requested page. Both comparison parties use the bid type.
+    rows = (
+        db.query(UploadedFile.project_id, UploadedFile.file_type, func.count())
+        .filter(UploadedFile.project_id.in_([p["id"] for p in projects]))
+        .group_by(UploadedFile.project_id, UploadedFile.file_type)
+    )
+    counts = {(pid, kind): count for pid, kind, count in rows}
+    for project in projects:
+        project["tender_file_count"] = counts.get((project["id"], "tender"), 0)
+        project["bid_file_count"] = counts.get((project["id"], "bid"), 0)
+
+
 @router.post("")
 def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
     project = Project(**project_in.model_dump(exclude={"project_type", "remark"}),
@@ -46,11 +59,13 @@ def list_projects(
     db: Session = Depends(get_db),
     limit: int | None = Query(None, ge=1, le=100),
     project_type: ProjectType | None = None,
+    include_file_counts: bool = False,
+    include_legacy: bool = True,
 ):
     query = db.query(Project, has_comparison_history)
     if project_type == "comparison":
         # Old mixed projects expose their existing reports as a read-only archive.
-        query = query.filter(is_comparison | has_comparison_history)
+        query = query.filter((is_comparison | has_comparison_history) if include_legacy else is_comparison)
     elif project_type == "evaluation":
         query = query.filter(~is_comparison)
     if keyword and keyword.strip():
@@ -68,6 +83,8 @@ def list_projects(
     projects = query.all()
     data = [_project_out(project, history, archive=project_type == "comparison")
             for project, history in projects]
+    if data and include_file_counts:
+        _add_file_counts(db, data)
     return success_response(data)
 
 

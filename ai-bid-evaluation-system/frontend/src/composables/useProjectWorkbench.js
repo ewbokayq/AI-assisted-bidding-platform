@@ -149,11 +149,12 @@ export function useProjectWorkbench(projectId, options = {}) {
   const activeTab = ref(normalizeWorkbenchTab(initialTab))
   const uploadFileType = ref('tender')
   // ElementPlus Upload 的受控文件列表（用于支持一次多文件选择、上传后清空）
-  const uploadFileList = ref([])
+  const uploadQueues = ref({ tender: [], bid: [] })
   const uploading = ref(false)
 
   const files = ref([])
   const filesLoading = ref(false)
+  const filesError = ref('')
   const parseLoadingMap = ref({})
   const chunkLoadingMap = ref({})
   const scoreItemLoadingMap = ref({})
@@ -360,6 +361,9 @@ export function useProjectWorkbench(projectId, options = {}) {
   const evaluationProgressUnchangedSince = ref(null)
   const selectedTenderFileIds = ref([])
   const selectedBidFileIds = ref([])
+  // Respect an explicit deselection across polling and model changes.
+  let tenderCleared = false
+  let bidCleared = false
   const stepFilePickDialogVisible = ref(false)
   const stepFilePickCandidates = ref([])
   const stepFilePickTitle = ref('')
@@ -375,7 +379,6 @@ export function useProjectWorkbench(projectId, options = {}) {
   const parseResultDialogTitle = computed(() =>
     parseResultFileName.value ? `解析结果 - ${parseResultFileName.value}` : '解析结果'
   )
-  const uploadSelectedFiles = computed(() => uploadFileList.value.map((f) => f?.raw).filter(Boolean))
   const isViewingHistory = computed(() => !!selectedHistoryRunId.value)
   const viewingHistoryRunId = computed(() => selectedHistoryRunId.value)
   const activeRunningRunIds = computed(() =>
@@ -669,7 +672,7 @@ export function useProjectWorkbench(projectId, options = {}) {
           ? `历史评标组合 #${String(summary.file_combo_no).padStart(3, '0')}`
           : '')
       const prefix = combo ? `${combo} · ${title}` : title
-      return `正在查看${prefix}（只读）。再次点击同一条可取消选中。流程控制 / 总进度 / 步骤详情均来自该次历史执行。`
+      return `正在查看${prefix}（只读）。再次点击同一条可取消选中。页面显示这次执行的进度和结果。`
     }
     if (!hasValidEvaluationSelection.value) {
       return '请至少选择1个招标文件和1个投标文件'
@@ -812,17 +815,17 @@ export function useProjectWorkbench(projectId, options = {}) {
         [...taskBidIds].sort((a, b) => a - b)
       )
 
-    if (!selectionMatchesTask && taskTenderIds.length && selectedTenderFileIds.value.length === 0) {
+    if (!tenderCleared && !selectionMatchesTask && taskTenderIds.length && selectedTenderFileIds.value.length === 0) {
       selectedTenderFileIds.value = [...taskTenderIds]
     }
-    if (!selectionMatchesTask && taskBidIds.length && selectedBidFileIds.value.length === 0) {
+    if (!bidCleared && !selectionMatchesTask && taskBidIds.length && selectedBidFileIds.value.length === 0) {
       selectedBidFileIds.value = [...taskBidIds]
     }
 
-    if (selectedTenderFileIds.value.length === 0 && tenderFiles.value.length === 1) {
+    if (!tenderCleared && selectedTenderFileIds.value.length === 0 && tenderFiles.value.length === 1) {
       selectedTenderFileIds.value = [tenderFiles.value[0].id]
     }
-    if (selectedBidFileIds.value.length === 0 && bidFiles.value.length === 1) {
+    if (!bidCleared && selectedBidFileIds.value.length === 0 && bidFiles.value.length === 1) {
       selectedBidFileIds.value = [bidFiles.value[0].id]
     }
 
@@ -836,7 +839,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     if (!projectId) return
     refreshEvaluationHistoryMatch({ silent: true })
     if (activeTab.value === 'evaluation') {
-      loadEvaluationStatus({ silent: true })
+      loadEvaluationStatus({ silent: true, force: true, skipFilesRefresh: true })
       return
     }
     fetchEvaluationTask()
@@ -914,6 +917,7 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   const onTenderSelectionChange = (ids, { source = 'user' } = {}) => {
     clearParseResultCache()
+    tenderCleared = source === 'user' && !ids.length
     selectedTenderFileIds.value = [...ids]
     if (source === 'user') {
       suppressHistoryAutoMatch = false
@@ -927,6 +931,7 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   const onBidSelectionChange = (ids, { source = 'user' } = {}) => {
     clearParseResultCache()
+    bidCleared = source === 'user' && !ids.length
     selectedBidFileIds.value = [...ids]
     if (source === 'user') {
       suppressHistoryAutoMatch = false
@@ -1023,8 +1028,10 @@ export function useProjectWorkbench(projectId, options = {}) {
     try {
       const result = await getProjectFiles(projectId, options)
       files.value = result.data || []
+      filesError.value = ''
       syncEvaluationFileSelection()
     } catch (error) {
+      filesError.value = '文件列表加载失败，请重新加载后再评标。'
       if (!options.silent) {
         logRequestError(error, '刷新文件列表失败')
       }
@@ -1033,6 +1040,9 @@ export function useProjectWorkbench(projectId, options = {}) {
       filesLoading.value = false
     }
   }
+
+  // User-initiated refreshes can retry in the file panel. Workflow callers of fetchFiles still receive errors.
+  const refreshFiles = () => fetchFiles().catch(() => {})
 
   const handleDeleteFile = async (file) => {
     try {
@@ -1076,21 +1086,17 @@ export function useProjectWorkbench(projectId, options = {}) {
   }
 
   const submitUpload = async () => {
-    if (!uploadSelectedFiles.value.length) {
+    if (activeTab.value !== 'info' || uploading.value) return
+    const fileType = uploadFileType.value
+    const filesToUpload = uploadQueues.value[fileType].filter(file => file?.raw)
+    if (!filesToUpload.length) {
       ElMessage.warning('请先选择文件')
       return
     }
-    await uploadBatch(uploadFileType.value, [...uploadFileList.value])
-    uploadFileList.value = []
-  }
-
-  const uploadBatch = async (fileType, filesToUpload) => {
-    if (uploading.value) return
     uploading.value = true
     try {
       for (const uploadFile of filesToUpload) {
         const raw = uploadFile?.raw
-        if (!raw) continue
         const fileName = uploadFile?.name || uploadFile?.uid || '文件'
         const localError = validateUploadFile(fileType, fileName)
         if (localError) {
@@ -1104,6 +1110,7 @@ export function useProjectWorkbench(projectId, options = {}) {
             fileType,
             file: raw
           })
+          uploadQueues.value[fileType] = uploadQueues.value[fileType].filter(file => file.uid !== uploadFile.uid)
           ElMessage.success(`上传成功 ${fileName}`)
         } catch (e) {
           // 单文件失败不影响其它文件
@@ -1120,13 +1127,7 @@ export function useProjectWorkbench(projectId, options = {}) {
         pruneEvaluationFileSelection()
       }
 
-      // 让评标任务/演示数据跟随当前选择实时变化
-      if (fileType === 'tender' && tenderFiles.value.length === 1) {
-        selectedTenderFileIds.value = [tenderFiles.value[0].id]
-      }
-      if (fileType === 'bid' && bidFiles.value.length === 1) {
-        selectedBidFileIds.value = [bidFiles.value[0].id]
-      }
+      // fetchFiles already selects the only available file unless explicitly cleared.
       await fetchEvaluationTask()
       if (activeTab.value === 'evaluation') {
         await loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
@@ -2139,6 +2140,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     const existingBid = bidIds.filter((id) => bidIdSet.has(id))
     const missingTender = tenderIds.length - existingTender.length
     const missingBid = bidIds.length - existingBid.length
+    tenderCleared = bidCleared = false
     selectedTenderFileIds.value = [...existingTender]
     selectedBidFileIds.value = [...existingBid]
     if (missingTender > 0 || missingBid > 0) {
@@ -2792,13 +2794,9 @@ export function useProjectWorkbench(projectId, options = {}) {
     evaluationPreflightLoading.value = true
     evaluationPreflightError.value = ''
 
-    evaluationStatusLoadPromise = (async () => {
+    evaluationStatusLoadPromise = Promise.resolve().then(async () => {
       try {
-        if (skipFilesRefresh) {
-          syncEvaluationFileSelection()
-        } else {
-          await fetchFiles({ silent })
-        }
+        if (!skipFilesRefresh) await fetchFiles({ silent })
         if (seq !== evaluationStatusLoadSeq) return null
 
         syncEvaluationFileSelection()
@@ -2822,16 +2820,21 @@ export function useProjectWorkbench(projectId, options = {}) {
           },
           { silent, skipErrorToast: silent }
         )
+        if (seq !== evaluationStatusLoadSeq) return null
+        if (result.data?.ready === false) {
+          evaluationPreflightError.value = result.data.message || '评标准备检查未通过。'
+        }
         evaluationDemoStats.value = {
           ...EMPTY_EVALUATION_DEMO_STATS,
           ...(result.data?.stats || {})
         }
         return result.data
       } catch (error) {
+        if (seq !== evaluationStatusLoadSeq) return null
         const tenderCount = selectedTenderFileIds.value.length
         const bidCount = selectedBidFileIds.value.length
         resetEvaluationDemoStats(tenderCount, bidCount)
-        evaluationPreflightError.value = '统计数据加载失败，可点击刷新'
+        evaluationPreflightError.value = '暂时无法检查评标环境，请稍后重试。'
         if (!silent) {
           logRequestError(error, '加载演示数据状态失败')
         }
@@ -2842,7 +2845,7 @@ export function useProjectWorkbench(projectId, options = {}) {
           evaluationStatusLoadPromise = null
         }
       }
-    })()
+    })
 
     return evaluationStatusLoadPromise
   }
@@ -2904,6 +2907,7 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   const handleStartEvaluation = async (force = false) => {
     if (evaluationStarting.value || evaluationResetting.value) return
+    if (filesError.value) return ElMessage.warning(filesError.value)
     pruneEvaluationFileSelection()
     if (!canStartEvaluation.value) return ElMessage.warning('请至少选择1个招标文件和1个投标文件')
     if (isLiveEvaluationRunning.value) return ElMessage.warning('当前文件组合正在执行AI评标')
@@ -2955,10 +2959,12 @@ export function useProjectWorkbench(projectId, options = {}) {
           .filter((item) => !item.passed)
           .map((item) => item.message)
         const reason = failedChecks.join('；') || preflight?.message || '前置校验未通过'
+        evaluationPreflightError.value = reason
         ElMessage.warning(reason)
         return
       }
 
+      evaluationPreflightError.value = ''
       const result = await runEvaluation(projectId, { ...config, rerunAll: force })
       runSubmitted = true
       if (submitted !== draft()) {
@@ -3813,7 +3819,8 @@ export function useProjectWorkbench(projectId, options = {}) {
       }
       await rematchHistoryForCurrentConfig({ reason: 'user_model_change' })
       if (!selectedHistoryRunId.value) {
-        await fetchEvaluationTask({ silent: true })
+        if (activeTab.value === 'evaluation') await fetchEvaluationPreflight()
+        else await fetchEvaluationTask({ silent: true })
       }
     }
   )
@@ -3871,7 +3878,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   )
 
   onMounted(async () => {
-    await fetchFiles()
+    await refreshFiles()
     await fetchEvaluationTask()
     await loadEvaluationHistory({ silent: true })
     if (selectedHistoryRunId.value) {
@@ -3897,10 +3904,11 @@ export function useProjectWorkbench(projectId, options = {}) {
     projectId,
     activeTab,
     uploadFileType,
-    uploadFileList,
+    uploadQueues,
     uploading,
     files,
     filesLoading,
+    filesError,
     parseLoadingMap,
     chunkLoadingMap,
     scoreItemLoadingMap,
@@ -4072,6 +4080,7 @@ export function useProjectWorkbench(projectId, options = {}) {
     confidenceTagType,
     goBack,
     fetchFiles,
+    refreshFiles,
     handleDeleteFile,
     openFilePreviewPage,
     formatSize,
@@ -4095,7 +4104,6 @@ export function useProjectWorkbench(projectId, options = {}) {
     stepStatusType,
     stepStatusClass,
     submitUpload,
-    uploadBatch,
     handleParse,
     showParseResult,
     showParseResultPicker,

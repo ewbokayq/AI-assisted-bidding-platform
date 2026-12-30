@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
@@ -131,6 +131,39 @@ class EvaluationScopeTests(unittest.TestCase):
         self.assertEqual(self.client.post(projects + "/1/comparisons", json={
             "tender": [1], "ours": [3], "winner": [4],
         }).status_code, 400)
+
+    def test_recent_projects_file_counts_and_type_limits(self):
+        def recent(kind):
+            response = self.client.get("/api/projects", params={
+                "project_type": kind, "limit": 5, "include_legacy": False, "include_file_counts": True,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            return [(p["id"], p["tender_file_count"], p["bid_file_count"]) for p in response.json()["data"]]
+
+        with self.session.begin() as db:
+            for role in ("ours", "winner"):
+                db.add(UploadedFile(project_id=2, file_type="bid", original_filename="同名.docx",
+                                    saved_filename=f"{role}-1.docx", file_path=f"{role}-1.docx"))
+        self.assertEqual(recent("evaluation"), [(1, 1, 1)])
+        # The legacy archive for project 1 must not reappear as a comparison.
+        self.assertEqual(recent("comparison"), [(2, 1, 3)])
+        self.assertNotIn("bid_file_count", self.client.get("/api/projects").json()["data"][0])
+
+        with self.session.begin() as db:
+            for pid in range(3, 15):
+                kind = "evaluation" if pid % 2 else "comparison"
+                db.add(Project(id=pid, project_name="同名项目", tender_unit="单位", remark=encode_remark(kind)))
+            engine = db.get_bind()
+
+        queries = []
+        def track(_conn, _cursor, statement, *_args):
+            queries.append(statement)
+
+        event.listen(engine, "before_cursor_execute", track)
+        self.addCleanup(event.remove, engine, "before_cursor_execute", track)
+        self.assertEqual(recent("evaluation"), [(pid, 0, 0) for pid in (13, 11, 9, 7, 5)])
+        self.assertEqual(recent("comparison"), [(pid, 0, 0) for pid in (14, 12, 10, 8, 6)])
+        self.assertEqual(len(queries), 4)  # One list query and one grouped count per section.
 
     def test_upload_and_comparison_file_boundary(self):
         from app.services.file_service import file_service

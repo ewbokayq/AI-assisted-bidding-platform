@@ -1,5 +1,5 @@
 <template>
-  <WorkbenchTabInfo v-show="wb.activeTab === 'info'" />
+  <WorkbenchTabInfo v-if="wb.activeTab === 'info'" />
   <WorkbenchTabEvaluation v-show="wb.activeTab === 'evaluation'" />
   <WorkbenchTabResults v-show="wb.activeTab === 'results'" />
   <WorkbenchTabReport v-show="wb.activeTab === 'report'" />

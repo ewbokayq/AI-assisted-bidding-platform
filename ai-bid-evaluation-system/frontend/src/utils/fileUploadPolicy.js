@@ -3,7 +3,7 @@ const TENDER_EXTENSIONS = [...TENDER_EXCEL_EXTENSIONS, '.docx', '.doc', '.pdf']
 export const TENDER_UPLOAD_ACCEPT = TENDER_EXTENSIONS.join(',')
 export const TENDER_UPLOAD_HINT = '支持 Excel（.xlsx、.xls）、Word（.docx、.doc）和 PDF'
 export const TENDER_UNSUPPORTED_MESSAGE = '招标文件格式不支持。' + TENDER_UPLOAD_HINT
-export const BID_UPLOAD_HINT = '投标文件继续支持系统原有格式（如 PDF、Word、Excel 等）'
+export const BID_UPLOAD_HINT = '支持 PDF、Word、Excel 等格式'
 
 export function getFileExtension(filename = '') {
   const name = String(filename || '')

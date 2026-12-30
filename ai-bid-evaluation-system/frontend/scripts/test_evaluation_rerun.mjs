@@ -33,12 +33,19 @@ try {
   const submissions = []
   let confirm = false
   let ready = true
+  let uploads = 0
   ElMessageBox.confirm = () => confirm ? Promise.resolve() : Promise.reject('cancel')
   ElMessage.success = ElMessage.warning = () => {}
   request.defaults.adapter = async config => {
     const path = config.url.split('/').at(-1)
     let data
-    if (path === 'history-match') data = { matched: true }
+    if (path === 'upload') {
+      uploads++
+      data = {}
+    } else if (config.url === '/api/files/project/1') {
+      data = [{ id: 1, file_type: 'tender' }, { id: 2, file_type: 'bid' }]
+    } else if (config.url === '/api/evaluation/project/1') data = latest
+    else if (path === 'history-match') data = { matched: true }
     else if (path === 'preflight') {
       assert.equal(config.params.llm_model_id, 'qwen3.5-27b')
       data = { ready }
@@ -52,6 +59,31 @@ try {
     else throw Error('Unexpected API ' + config.url)
     return { data: { code: 200, data }, config, status: 200 }
   }
+
+  // The evaluation tab must never submit files, even when a file is queued on the files tab.
+  wb.uploadQueues.tender = [{ uid: 1, name: '评分规则.docx', raw: new Blob(['test']) }]
+  await wb.submitUpload()
+  assert.equal(uploads, 0)
+  assert.equal(wb.uploadQueues.tender.length, 1)
+
+  // Refreshing a single-file project should respect an explicit deselection.
+  wb.evaluationTask = history
+  wb.toggleTenderFile(1)
+  wb.toggleBidFile(2)
+  await wb.loadEvaluationStatus({ force: true })
+  assert.deepEqual(wb.selectedTenderFileIds, [])
+  assert.deepEqual(wb.selectedBidFileIds, [])
+  assert.equal(wb.canStartOneClickEvaluation, false)
+  wb.toggleTenderFile(1)
+  wb.toggleBidFile(2)
+  ready = false
+  await wb.loadEvaluationStatus({ force: true })
+  assert.ok(wb.evaluationPreflightError)
+  ready = true
+  await wb.fetchEvaluationPreflight()
+  assert.equal(wb.evaluationPreflightError, '')
+  assert.equal(wb.canStartOneClickEvaluation, true)
+  console.log('PASS file upload guard, deselection, refresh and preflight recovery')
 
   function viewCompletedRun() {
     wb.evaluationTask = { ...latest, status: 'completed', progress_percent: 100 }

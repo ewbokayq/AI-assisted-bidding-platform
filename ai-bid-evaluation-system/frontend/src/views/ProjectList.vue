@@ -36,7 +36,7 @@
         </template>
       </ProjectTable>
     </section>
-    <ProjectCreateDialog :key="projectType" v-model="creating" :project-type="projectType" @created="handleReset" />
+    <ProjectCreateDialog :key="projectType" v-model="creating" :project-type="projectType" @created="openCreatedProject" />
   </section>
 </template>
 
@@ -54,7 +54,7 @@ import {
   getProjects
 } from '../api/projects'
 import { formatApiErrorMessage } from '../api/request'
-import { clearLastProjectId, readLastProjectId } from '../utils/workbenchNavigation'
+import { clearLastProjectId, readLastProjectId, newProjectLocation } from '../utils/workbenchNavigation'
 
 const route = useRoute()
 const router = useRouter()
@@ -99,6 +99,11 @@ const handleSearch = () => {
 const handleReset = () => {
   keyword.value = ''
   handleSearch()
+}
+
+function openCreatedProject(id) {
+  if (!id) return handleReset()
+  router.push(newProjectLocation(id, projectType.value))
 }
 
 const buildDeleteConfirmMessage = (row, preview) => {

@@ -13,6 +13,7 @@ import {
   clearLastProjectId,
   normalizeWorkbenchTab,
   projectLocation,
+  newProjectLocation,
   projectTab,
   readLastProjectId,
   rememberLastProjectId,
@@ -27,6 +28,8 @@ function testNormalizeTab() {
   assert.equal(normalizeWorkbenchTab('comparison-results'), 'comparison-results')
   const evaluation = { id: 11, project_type: 'evaluation' }
   const comparison = { id: 12, project_type: 'comparison' }
+  assert.deepEqual(newProjectLocation(11, 'evaluation'), buildProjectWorkbenchLocation(11, 'info'))
+  assert.deepEqual(newProjectLocation(12, 'comparison'), buildProjectWorkbenchLocation(12, 'compare'))
   assert.deepEqual(projectLocation(evaluation), buildProjectWorkbenchLocation(11, 'evaluation'))
   assert.deepEqual(projectLocation(comparison), buildProjectWorkbenchLocation(12, 'compare'))
   assert.equal(projectTab(evaluation, 'compare'), 'evaluation')

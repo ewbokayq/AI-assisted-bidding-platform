@@ -1,11 +1,9 @@
 <template>
-  <section class="overview">
-    <header class="intro">
+  <header class="overview">
+    <div>
       <h1>项目总览</h1>
-      <p>进入最近创建的项目，或前往项目管理开展 AI 评标和 AI 对标。</p>
-      <el-button size="large" @click="router.push({ name: 'projects' })">
-        项目管理 <el-icon class="el-icon--right"><ArrowRight /></el-icon>
-      </el-button>
+      <p>按创建时间展示每类最新的 5 个项目。</p>
+    </div>
       <svg aria-hidden="true" viewBox="0 0 410 210" fill="none" class="documents">
         <defs>
           <linearGradient id="paper" x2=".85" y2="1">
@@ -25,101 +23,95 @@
         <circle cx="205" cy="105" r="33" fill="#0c467a" stroke="#7be9e2" stroke-width="2"/>
         <path d="M189 105L200 116L222 94" stroke="#8ef4e4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-    </header>
-    <dl class="metrics">
-      <div v-for="[key, label, icon] in metrics" :key="key">
-        <el-icon :size="23"><component :is="icon" /></el-icon>
-        <dt>{{ label }}</dt>
-        <dd>{{ stats[key]?.toLocaleString() ?? '—' }}</dd>
-      </div>
-    </dl>
-  </section>
+    <el-button size="large" @click="router.push({ name: 'projects' })">
+      项目管理 <el-icon class="el-icon--right"><ArrowRight /></el-icon>
+    </el-button>
+  </header>
 
-  <section class="project-panel">
+  <section v-for="group in groups" :key="group.type" class="project-panel recent" :class="group.type">
     <header class="project-toolbar">
-      <h2>最新项目</h2>
+      <h2>
+        <el-icon><component :is="group.type === 'evaluation' ? Finished : Switch" /></el-icon>
+        {{ group.title }}
+        <small v-if="stats[group.type + '_projects'] != null">共 {{ stats[group.type + '_projects'] }} 个</small>
+      </h2>
+      <span v-if="group.type === 'comparison'" class="note">投标文件包含我方和中标方标书</span>
     </header>
-    <ProjectTable compact :projects="projects" :loading="loading"
-      :empty-text="failed ? '暂时无法加载项目' : '暂无项目，请前往项目管理创建'">
+    <ProjectTable compact :projects="group.projects" :loading="group.loading"
+      :empty-text="group.failed ? '暂时无法加载项目' : '暂无' + group.label + '项目，请前往项目管理创建'">
       <template #empty>
-        <el-button v-if="failed" @click="loadProjects">重新加载</el-button>
+        <el-button v-if="group.failed" @click="loadProjects(group)">重新加载</el-button>
       </template>
     </ProjectTable>
   </section>
 </template>
 
 <script setup>
-import { ArrowRight, Document, Files, Finished, Switch } from '@element-plus/icons-vue'
-import { onMounted, ref } from 'vue'
+import { ArrowRight, Finished, Switch } from '@element-plus/icons-vue'
+import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getProjects, getProjectStats } from '../api/projects'
 import ProjectTable from '../components/ProjectTable.vue'
 
 const router = useRouter()
 const stats = ref({})
-const projects = ref([])
-const loading = ref(true)
-const failed = ref(false)
-const metrics = [
-  ['project_count', '项目总数', Files],
-  ['evaluation_projects', 'AI 评标项目', Finished],
-  ['comparison_projects', 'AI 对标项目', Switch],
-  ['uploaded_files_count', '已上传文件', Document]
-]
+const groups = reactive([
+  { type: 'evaluation', title: '最新评标项目', label: '评标', projects: [], loading: true },
+  { type: 'comparison', title: '最新对标项目', label: '对标', projects: [], loading: true }
+])
 
-async function loadProjects() {
-  loading.value = true
-  failed.value = false
+async function loadProjects(group) {
+  group.loading = true
+  group.failed = false
   try {
-    projects.value = (await getProjects({ limit: 5 })).data.slice(0, 5)
+    const { data } = await getProjects({
+      project_type: group.type, limit: 5, include_legacy: false, include_file_counts: true
+    })
+    group.projects = data
   } catch {
-    failed.value = true
+    group.failed = true
   } finally {
-    loading.value = false
+    group.loading = false
   }
 }
 
 onMounted(async () => {
-  loadProjects()
+  groups.forEach(loadProjects)
   try {
     stats.value = (await getProjectStats()).data || {}
   } catch {
-    // Leave missing counts blank. The HTTP client already displays the error.
+    // Keep the lists usable even if totals are unavailable.
   }
 })
 </script>
 
 <style scoped>
-.overview { margin-bottom: 24px; box-shadow: var(--wb-shadow); border-radius: var(--wb-radius); overflow: hidden; }
-.intro { position: relative; padding: 26px 34px; background: linear-gradient(108deg, #122b51, #214f9a 64%, #0d6c83); color: white; }
-.intro::before {
+.overview {
+  position: relative; isolation: isolate; display: flex; align-items: center; justify-content: space-between;
+  overflow: hidden; padding: 26px 32px; border-radius: var(--wb-radius); color: white;
+  background: linear-gradient(112deg, #132d52, #1a498e 61%, #0d657c);
+}
+.overview::before {
   content: ''; position: absolute; inset: 0; pointer-events: none;
-  background-image: linear-gradient(#ffffff12 1px, transparent 1px), linear-gradient(to right, #ffffff12 1px, transparent 1px);
-  background-size: 32px 32px; mask-image: linear-gradient(90deg, transparent 40%, black);
+  background-image: linear-gradient(#ffffff0f 1px, transparent 1px), linear-gradient(to right, #ffffff0f 1px, transparent 1px);
+  background-size: 28px 28px; mask-image: linear-gradient(90deg, transparent 20%, black);
 }
-.intro h1 { margin: 0; font-size: 30px; letter-spacing: 1px; }
-.intro p { max-width: 58%; font-size: 15px; color: #dbeaff; line-height: 1.75; margin: 8px 0 18px; }
-.intro .el-button { font-weight: 600; color: #163e85; border-color: transparent; }
-.documents { position: absolute; top: 4%; right: 4%; width: 34%; height: 92%; }
-.metrics { margin: 0; background: white; display: grid; grid-template-columns: repeat(4, 1fr); padding: 22px 0; }
-.metrics div { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 16px; padding-left: 12%; }
-.metrics div + div { border-left: 1px solid var(--wb-border); }
-.metrics .el-icon { grid-row: span 2; padding: 12px; color: var(--wb-primary); background: var(--wb-primary-soft); border-radius: 12px; }
-.metrics div:nth-child(3) .el-icon { color: #087f78; background: #e5f7f1; }
-.metrics div:last-child .el-icon { color: #af6310; background: #fff4e2; }
-.metrics dt { font-size: 13px; color: var(--wb-muted); }
-.metrics dd { font-size: 26px; font-weight: 600; margin: 3px 0 0; }
-@media (max-width: 800px) {
-  .metrics { grid-template-columns: repeat(2, 1fr); row-gap: 18px; }
-  .metrics div { column-gap: 10px; padding-left: 18px; }
-  .metrics .el-icon { padding: 7px; }
-  .metrics dd { font-size: 22px; }
-}
-@media (max-width: 640px) {
-  .intro { padding: 22px 18px; }
-  .intro h1 { font-size: 24px; }
-  .intro p { max-width: none; font-size: 14px; }
-  .intro .el-button { padding: 0 14px; }
-  .documents { display: none; }
+h1 { margin: 0; font-size: 25px; letter-spacing: .04em; }
+p { margin: 7px 0 0; color: #d2e3fa; font-size: 14px; }
+.documents { position: absolute; z-index: -1; right: 20%; width: 26%; height: 95%; }
+.overview .el-button { font-weight: 600; color: #163e85; border: none; }
+.recent { margin-top: 20px; }
+.comparison { --wb-primary: #08766f; --wb-primary-soft: #e5f7f1; }
+h2 { display: flex; align-items: center; gap: 9px; }
+h2 .el-icon { color: var(--wb-primary); font-size: 21px; }
+small { font-size: 13px; font-weight: 500; margin-left: 2px; }
+small, .note { color: var(--wb-muted); }
+.note { font-size: 13px; }
+@media (max-width: 700px) {
+  .overview { padding: 20px 16px; }
+  h1 { font-size: 21px; }
+  p, .documents { display: none; }
+  .project-toolbar { padding: 15px; gap: 6px; }
+  .note { flex-basis: 100%; }
 }
 </style>

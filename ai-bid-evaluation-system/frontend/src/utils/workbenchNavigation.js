@@ -27,6 +27,11 @@ export function buildProjectWorkbenchLocation(projectId, tab = DEFAULT_WORKBENCH
   }
 }
 
+// First visit starts with file preparation. Returning users go straight to their workflow.
+export function newProjectLocation(id, type) {
+  return buildProjectWorkbenchLocation(id, type === 'comparison' ? 'compare' : 'info')
+}
+
 export function projectLocation(project) {
   const tab = project.legacy_comparison ? 'comparison-results'
     : project.project_type === 'comparison' ? 'compare' : 'evaluation'

@@ -1,75 +1,44 @@
 <template>
-  <el-card shadow="never" class="workbench-card model-selection-card" v-loading="loading">
-    <template #header>
-      <div class="model-selection-header">
-        <span>评标模型选择</span>
-        <div class="header-actions">
-          <el-button link type="primary" :loading="rechecking" @click="handleRecheck">重新检测</el-button>
-          <el-button link type="primary" @click="handleResetDefaults">恢复默认</el-button>
-        </div>
+  <section class="project-panel model-selection-card" v-loading="loading">
+    <header class="project-toolbar">
+      <h2><el-icon><Cpu /></el-icon>内网模型</h2>
+      <div class="header-actions">
+        <el-button link type="primary" :disabled="locked" :loading="rechecking" :icon="Refresh" @click="handleRecheck">重新检测</el-button>
+        <el-button link :disabled="locked" @click="handleResetDefaults">恢复默认</el-button>
       </div>
-    </template>
-
-    <el-alert
-      v-if="errorMessage"
-      :title="errorMessage"
-      type="warning"
-      show-icon
-      :closable="false"
-      class="model-alert"
-    />
-    <el-alert
-      v-if="llmUnavailable"
-      title="当前没有可用的大语言模型，无法执行需要 LLM 的评标任务。"
-      type="error"
-      show-icon
-      :closable="false"
-      class="model-alert"
-    />
-
+    </header>
+    <div v-if="categories.length" class="model-hint">可直接使用默认模型，也可按需切换。</div>
     <div class="categories">
-      <div v-for="category in categories" :key="category.key" class="model-category">
-        <div class="category-title">{{ category.label }}</div>
-        <div class="model-list">
-          <label
-            v-for="model in category.models"
-            :key="model.id"
-            class="model-row"
-            :class="{
-              'is-selected': isSelected(category.key, model.id),
-              'is-disabled': !canSelect(model),
-              'is-unhealthy': isUnhealthy(model)
-            }"
-          >
-            <input
-              class="model-checkbox"
-              type="checkbox"
-              :checked="isSelected(category.key, model.id)"
-              :disabled="!canSelect(model) || locked"
-              @change.prevent="handleToggle(category.key, model)"
-            />
-            <span class="model-name" :class="{ 'text-danger': isUnhealthy(model) }">
-              {{ normalizeModelDisplayName(model.display_name) }}
-            </span>
-            <span class="model-status" :class="statusClass(model)">
-              {{ statusText(model) }}
-              <template v-if="model.is_default_candidate && isSelected(category.key, model.id) && !manualOverrides[category.key]">
-                ｜默认
-              </template>
-            </span>
-            <span v-if="isUnhealthy(model) && model.health_reason" class="model-reason text-danger">
-              {{ model.health_reason }}
-            </span>
-          </label>
+      <div v-for="category in categories" :key="category.key">
+        <div class="category-title">
+          <strong>{{ labels[category.key] || category.label }}</strong>
+          <small v-if="chosen[category.key]" :class="statusClass(chosen[category.key])"
+                 :title="chosen[category.key].health_reason">
+            {{ statusText(chosen[category.key]) }}
+          </small>
+          <small v-else>未选择</small>
         </div>
+        <el-select :model-value="selected[category.key]" :disabled="locked"
+                   :aria-label="labels[category.key] || category.label" placeholder="请选择可用模型"
+                   @change="id => handleToggle(category.key, category.models.find(m => m.id === id))">
+          <el-option v-for="model in category.models" :key="model.id" :value="model.id"
+                     :label="normalizeModelDisplayName(model.display_name)" :disabled="!canSelect(model)"
+                     :title="model.health_reason || model.display_name">
+            {{ normalizeModelDisplayName(model.display_name) }} · {{ statusText(model) }}
+          </el-option>
+        </el-select>
       </div>
     </div>
-  </el-card>
+    <p v-if="errorMessage || (!loading && llmUnavailable)" role="alert">
+      {{ errorMessage || '大语言模型暂不可用，请重新检测或选择其他可用模型。' }}
+    </p>
+  </section>
 </template>
 
 <script setup>
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Cpu, Refresh } from '@element-plus/icons-vue'
 
 import { getModelCatalog, previewModelSelection, recheckModelHealth } from '../../api/models'
 import { normalizeModelDisplayName } from '../../utils/modelDisplay'
@@ -85,25 +54,17 @@ const sources = ref({})
 const manualOverrides = ref({})
 const healthPollTimer = ref(null)
 
-// Running task keeps its own bound snapshot; page draft may still change for the next run.
-const locked = computed(() => false)
-const llmUnavailable = computed(() => {
-  const llmCategory = categories.value.find((item) => item.key === 'llm')
-  if (!llmCategory) return false
-  const hasHealthy = (llmCategory.models || []).some((model) => model.health_status === 'healthy')
-  return !hasHealthy || !selected.value.llm
-})
+const labels = { llm: '大语言模型', document_parse: '文档解析', embedding: '向量检索', reranker: '证据精排' }
+const updating = ref(false)
+const locked = computed(() => loading.value || rechecking.value || updating.value || wb.evaluationStarting)
+const chosen = computed(() => Object.fromEntries(categories.value.map(group => [
+  group.key, group.models.find(model => model.id === selected.value[group.key])
+])))
+const llmUnavailable = computed(() => chosen.value.llm?.health_status !== 'healthy')
+watch(locked, busy => { wb.evaluationModelCatalog.updating = busy }, { flush: 'sync' })
 
 function canSelect(model) {
   return model.health_status === 'healthy'
-}
-
-function isUnhealthy(model) {
-  return model.health_status === 'unhealthy'
-}
-
-function isSelected(categoryKey, modelId) {
-  return selected.value?.[categoryKey] === modelId
 }
 
 function statusText(model) {
@@ -123,7 +84,9 @@ function statusClass(model) {
   return 'status-pending'
 }
 
+let catalogVersion = 0
 function applyCatalog(payload) {
+  catalogVersion++
   categories.value = payload?.categories || []
   const selection = payload?.selection || {}
   selected.value = { ...(selection.selected || {}) }
@@ -141,11 +104,14 @@ function syncToWorkbench() {
   }
   wb.evaluationModelCatalog = {
     categories: categories.value,
+    updating: locked.value,
     llmUnavailable: llmUnavailable.value
   }
 }
 
 async function loadCatalog({ silent = true, preserveManual = true } = {}) {
+  if (locked.value) return
+  const version = ++catalogVersion
   loading.value = !silent
   try {
     let result
@@ -158,9 +124,11 @@ async function loadCatalog({ silent = true, preserveManual = true } = {}) {
     } else {
       result = await getModelCatalog({ silent })
     }
+    if (version !== catalogVersion || (silent && locked.value)) return
     applyCatalog(result.data)
     errorMessage.value = ''
   } catch (error) {
+    if (version !== catalogVersion) return
     errorMessage.value = '模型列表加载失败，可点击重新检测'
     if (!silent) {
       ElMessage.warning(errorMessage.value)
@@ -170,55 +138,34 @@ async function loadCatalog({ silent = true, preserveManual = true } = {}) {
   }
 }
 
-async function handleToggle(categoryKey, model) {
-  if (locked.value) {
-    ElMessage.warning('评标任务执行中，不能修改模型选择')
-    return
-  }
-  if (!canSelect(model)) {
-    ElMessage.warning(model.health_reason || '该模型当前不可选')
-    return
-  }
-  if (isSelected(categoryKey, model.id)) {
-    // Keep at least one selection when healthy alternatives exist.
-    return
-  }
-
-  const nextSelected = { ...selected.value, [categoryKey]: model.id }
-  const nextSources = { ...sources.value, [categoryKey]: 'manual' }
-  const nextOverrides = { ...manualOverrides.value, [categoryKey]: model.id }
-
+async function handleToggle(key, model) {
+  if (locked.value || !model || !canSelect(model) || selected.value[key] === model.id) return
+  updating.value = true
   try {
     const result = await previewModelSelection({
-      selected: nextSelected,
-      sources: nextSources,
-      manual_overrides: nextOverrides
+      manual_overrides: { ...manualOverrides.value, [key]: model.id }
     })
     applyCatalog(result.data)
-    // Ensure manual override sticks even if preview rebuilds auto elsewhere.
-    selected.value = { ...selected.value, [categoryKey]: model.id }
-    sources.value = { ...sources.value, [categoryKey]: 'manual' }
-    manualOverrides.value = { ...manualOverrides.value, [categoryKey]: model.id }
-    syncToWorkbench()
-  } catch (error) {
-    selected.value = nextSelected
-    sources.value = nextSources
-    manualOverrides.value = nextOverrides
-    syncToWorkbench()
+    errorMessage.value = ''
+  } catch {
+    ElMessage.warning('模型切换失败，已保留原选择')
+  } finally {
+    updating.value = false
   }
 }
 
 async function handleResetDefaults() {
-  if (locked.value) {
-    ElMessage.warning('评标任务执行中，不能修改模型选择')
-    return
-  }
+  if (locked.value) return
+  updating.value = true
   try {
     const result = await previewModelSelection({ reset_to_default: true })
     applyCatalog(result.data)
+    errorMessage.value = ''
     ElMessage.success('已恢复默认模型选择')
-  } catch (error) {
-    await loadCatalog({ silent: false })
+  } catch {
+    ElMessage.warning('恢复默认模型失败，已保留原选择')
+  } finally {
+    updating.value = false
   }
 }
 
@@ -233,6 +180,7 @@ async function handleRecheck() {
       manual_overrides: manualOverrides.value
     })
     applyCatalog(result2.data || result.data)
+    errorMessage.value = ''
     ElMessage.success('健康检测已完成')
   } catch (error) {
     errorMessage.value = '重新检测失败'
@@ -260,6 +208,7 @@ function applyExternalSelection(selection, { source = 'history' } = {}) {
     ...((selection && (selection.effective || selection.selected)) || {})
   }
   if (!Object.keys(effective).length) return
+  if (!loading.value) catalogVersion++
   selected.value = { ...effective }
   const nextSources = { ...(selection?.sources || {}) }
   const nextOverrides = { ...(selection?.manual_overrides || {}) }
@@ -303,10 +252,12 @@ onMounted(async () => {
       source: wb.historyModelApplyRequest.source || 'history'
     })
   }
-  startHealthPolling()
+  if (!disposed) startHealthPolling()
 })
 
+let disposed = false
 onUnmounted(() => {
+  disposed = true
   stopHealthPolling()
 })
 
@@ -323,112 +274,18 @@ defineExpose({
 </script>
 
 <style scoped>
-.model-selection-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.model-alert {
-  margin-bottom: 12px;
-}
-
-.categories {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
-  gap: 16px;
-}
-
-.category-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: #1d1d1f;
-  margin-bottom: 8px;
-}
-
-.model-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.model-row {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  padding: 8px;
-  overflow-wrap: anywhere;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  cursor: pointer;
-}
-
-.model-row.is-selected {
-  background: #f2f7ff;
-  border-color: #d6e4ff;
-}
-
-.model-row.is-disabled {
-  cursor: not-allowed;
-  opacity: 0.85;
-}
-
-.model-row.is-unhealthy {
-  background: #fff5f5;
-}
-
-.model-checkbox {
-  width: 16px;
-  height: 16px;
-  margin: 0;
-  accent-color: var(--wb-primary);
-}
-
-.model-name {
-  font-size: 14px;
-  color: #1d1d1f;
-}
-
-.model-status {
-  font-size: 13px;
-}
-
-.model-reason {
-  grid-column: 2 / -1;
-  font-size: 12px;
-}
-
-.status-ok {
-  color: #067d3f;
-}
-
-.status-bad,
-.text-danger {
-  color: #d70015;
-}
-
-.status-pending {
-  color: #86868b;
-}
-
-@media (max-width: 768px) {
-  .model-row {
-    grid-template-columns: 20px minmax(0, 1fr);
-    grid-auto-rows: auto;
-  }
-
-  .model-status,
-  .model-reason {
-    grid-column: 2;
-  }
+.model-hint { margin: -7px 22px 17px; color: var(--wb-muted); font-size: 13px; }
+.categories { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 22px; padding: 2px 22px 22px; }
+.category-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; font-size: 14px; }
+.category-title strong { font-weight: 500; }
+small { color: var(--wb-muted); font-size: 12px; }
+small::before { display: inline-block; vertical-align: 2px; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; content: ''; background: currentColor; }
+.status-ok { color: #107964; }
+.status-bad, p { color: #a73b33; }
+p { margin: 0 22px 20px; font-size: 13px; }
+.el-select :deep(.el-select__wrapper) { min-height: 38px; }
+@media(max-width: 620px) {
+  .model-hint { margin-inline: 16px; }
+  .categories { grid-template-columns: minmax(0,1fr); padding: 0 16px 16px; }
 }
 </style>
