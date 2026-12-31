@@ -1,4 +1,5 @@
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -10,6 +11,7 @@ class EvaluationModelSelection(BaseModel):
 
 
 class EvaluationRunRequest(BaseModel):
+    client_request_id: UUID | None = Field(None, description="本次启动的请求标识，网络重试时保持不变")
     tender_file_ids: list[int] | None = Field(None, description="本次评标使用的招标文件 ID 列表")
     bid_file_ids: list[int] | None = Field(None, description="本次评标使用的投标文件 ID 列表")
     tender_file_id: int | None = Field(None, description="兼容旧版单招标文件 ID")

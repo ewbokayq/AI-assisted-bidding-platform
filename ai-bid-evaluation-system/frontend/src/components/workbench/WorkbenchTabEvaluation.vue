@@ -1,7 +1,7 @@
 <template>
   <div class="tab-evaluation">
     <div class="evaluation-layout">
-      <div class="configuration">
+      <div class="configuration" :inert="awaitingReceipt">
         <EvaluationFilePicker />
         <ModelSelectionPanel />
       </div>
@@ -11,9 +11,10 @@
           <svg viewBox="0 0 160 110" fill="none" stroke="currentColor" aria-hidden="true">
             <path v-for="i in 10" :key="i" :d="'M' + (i * 9) + ' 120 L95 ' + (96 - i * 5) + ' L175 ' + (63 - i * 8)" />
           </svg>
-          <h2>{{ viewingArchive ? '历史评标' : '本次评标' }}</h2>
-          <strong role="status">{{ summaryTitle }}</strong>
-          <div v-if="started" class="progress-wrap">
+          <h2>{{ viewingArchive && !launch ? '历史评标' : '本次评标' }}</h2>
+          <strong role="status" aria-atomic="true">{{ summaryTitle }}</strong>
+          <div v-if="launch && !uncertain" class="waiting-line" aria-hidden="true"></div>
+          <div v-else-if="started && !launch && !checking" class="progress-wrap">
             <el-progress :percentage="progress" :stroke-width="6" :show-text="false" color="#75ecdb" />
             <b>{{ progress }}%</b>
           </div>
@@ -29,31 +30,35 @@
               <dd :class="{ missing: !item.ready }">{{ item.value }}</dd>
             </div>
           </dl>
-          <p v-if="message" class="guidance">{{ message }}</p>
+          <p v-if="message" class="guidance" :class="{ caution: uncertain }">{{ message }}</p>
           <div v-if="preflightProblem" class="error" role="alert">
             {{ wb.evaluationPreflightError }}
             <el-button link type="primary" @click="wb.fetchEvaluationPreflight()">重新检查</el-button>
           </div>
-          <p v-if="wb.evaluationStuckWarning && !viewingArchive" class="error">
+          <p v-if="wb.evaluationStuckWarning && !viewingArchive && !launch" class="error">
             任务长时间未更新，可重置流程后重新评标。
           </p>
-          <p v-if="status === 'failed' && !viewingArchive" class="error" role="alert">
+          <p v-if="status === 'failed' && !viewingArchive && !launch && !checking" class="error" role="alert">
             {{ evaluationErrorFriendly || '评标未完成，请查看下方的步骤详情。' }}
           </p>
-          <div class="actions">
+          <div v-if="uncertain" class="actions">
+            <el-button type="primary" size="large" :icon="RefreshRight" :disabled="wb.evaluationStarting"
+                       @click="wb.checkSubmittedEvaluation()">查询提交状态</el-button>
+          </div>
+          <div v-else-if="!launch" class="actions">
             <el-button v-if="wb.canConfirmEvaluation" type="primary" size="large" :loading="wb.evaluationStarting"
                        :disabled="busy" @click="wb.handleResumeEvaluation">继续评标</el-button>
             <el-button v-if="hasScores" type="primary" size="large" :icon="DataAnalysis"
                        @click="wb.openScorePreviewFromEvaluation()">查看评分结果</el-button>
             <el-button v-if="!wb.canConfirmEvaluation" :type="hasScores ? 'default' : 'primary'" size="large"
-                       :icon="VideoPlay" :loading="wb.launchMode === 'one'"
+                       :icon="VideoPlay"
                        :disabled="!wb.canStartOneClickEvaluation || !ready || busy"
                        @click="wb.handleStartEvaluation(false)">
               {{ wb.isLiveEvaluationRunning ? '评标进行中' : '一键AI评标' }}
             </el-button>
           </div>
-          <div v-if="started || wb.evaluationHistoryMatch?.matched" class="other-actions">
-            <el-button v-if="!wb.isLiveEvaluationRunning" link type="primary" :loading="wb.launchMode === 'all'" :icon="RefreshRight"
+          <div v-if="!launch && (started || wb.hasPreviousEvaluation)" class="other-actions">
+            <el-button v-if="!wb.isLiveEvaluationRunning" link type="primary" :icon="RefreshRight"
                        :disabled="!wb.canRerunAllEvaluation || !ready || busy"
                        @click="wb.handleStartEvaluation(true)">重新全部执行</el-button>
             <el-button v-if="started && !viewingArchive && !wb.isEvaluationCompleted" link :loading="wb.evaluationResetting"
@@ -66,7 +71,7 @@
       </aside>
     </div>
 
-    <el-card v-if="started && wb.evaluationStepsDisplay.length" shadow="never" class="workbench-card">
+    <el-card v-if="started && !launch && wb.evaluationStepsDisplay.length" shadow="never" class="workbench-card">
       <template #header>
         <div class="section-header">
           <span>步骤详情</span>
@@ -142,7 +147,7 @@
       </el-table>
     </el-card>
 
-    <EvaluationHistoryPanel v-if="wb.evaluationHistoryGroups.length || wb.evaluationHistoryError" />
+    <EvaluationHistoryPanel v-if="wb.evaluationHistoryGroups.length || wb.evaluationHistoryError" :inert="awaitingReceipt" />
   </div>
 </template>
 
@@ -166,7 +171,20 @@ import ModelSelectionPanel from './ModelSelectionPanel.vue'
 
 const wb = inject('wb', null)
 
+// The previous run remains selected until the server acknowledges this submission.
+// Keep its scores, progress and actions out of the active status card in the meantime.
+const launchStates = {
+  submitting: { title: '正在提交评标任务', hint: '正在核对所选文件和模型，请稍候。' },
+  slow: { title: '服务器响应较慢', hint: '仍在等待提交结果，无需重复点击。' },
+  recovering: { title: '正在确认提交状态', hint: '正在查询本轮评标是否已受理，无需再次提交。' },
+  uncertain: { title: '提交状态待确认', hint: '暂时无法确认任务是否已受理。查询状态不会重复提交任务。' },
+  queued: { title: '已提交，等待执行', hint: '本轮评标已进入队列，系统会自动开始并更新进度。' }
+}
 const viewingArchive = computed(() => wb?.isViewingHistory && !wb?.isViewingLiveBoundHistoryRun)
+const awaitingReceipt = computed(() => !!launchStates[wb.launchPhase])
+const uncertain = computed(() => wb.launchPhase === 'uncertain')
+const launch = computed(() => launchStates[wb.launchPhase] ||
+  (wb.isEvaluationQueued && !viewingArchive.value ? launchStates.queued : null))
 const displayedTask = computed(() => wb.displayedEvaluationTask || wb.evaluationTask)
 const status = computed(() => wb.effectiveEvaluationStatus)
 const started = computed(() => !['not_started', 'pending', 'cancelled', undefined].includes(status.value))
@@ -179,11 +197,12 @@ const languageModel = computed(() => {
   return normalizeModelDisplayName(category?.models.find(model => model.id === id)?.display_name || id)
 })
 const modelReady = computed(() => !!languageModel.value && !wb.evaluationModelCatalog.llmUnavailable)
-const preflightProblem = computed(() => !started.value && wb.canStartEvaluation && modelReady.value &&
+const preflightProblem = computed(() => !launch.value && !wb.isLiveEvaluationRunning && wb.canStartEvaluation &&
   !wb.filesError && !!wb.evaluationPreflightError)
+const checking = computed(() => wb.evaluationPreflightLoading || preflightProblem.value)
 const ready = computed(() => wb.canStartEvaluation && !wb.filesError && modelReady.value && !preflightProblem.value)
 const busy = computed(() => wb.evaluationStarting || wb.evaluationResetting || wb.evaluationModelCatalog.updating ||
-  wb.uploading || wb.filesLoading || (!started.value && wb.evaluationPreflightLoading))
+  wb.uploading || wb.filesLoading || wb.evaluationPreflightLoading)
 const checklist = computed(() => {
   function files(title, all, selected) {
     return { title, ready: !!selected.length, value: selected.length ? '已选 ' + selected.length + ' 份'
@@ -197,6 +216,9 @@ const checklist = computed(() => {
   ]
 })
 const summaryTitle = computed(() => {
+  if (launch.value) return launch.value.title
+  if (wb.evaluationPreflightLoading) return '正在检查评标环境'
+  if (preflightProblem.value) return '准备检查未通过'
   if (wb.isEvaluationCompleted && scoring.value?.incomplete) return '流程已结束，评分待复核'
   if (started.value) return wb.workflowStatusText(status.value)
   if (wb.filesError) return '文件加载失败'
@@ -204,14 +226,18 @@ const summaryTitle = computed(() => {
   if (!wb.hasEvaluationFiles) return '待准备文件'
   if (!wb.canStartEvaluation) return '待选择文件'
   if (!modelReady.value) return '待确认模型'
-  if (wb.evaluationPreflightLoading) return '正在检查评标环境'
-  if (preflightProblem.value) return '准备检查未通过'
   return '可以开始评标'
 })
 const message = computed(() => {
+  if (launch.value) return launch.value.hint
+  if (checking.value) return ''
   if (viewingArchive.value) return wb.evaluationStatusHint
-  if (wb.isEvaluationRunning || wb.canConfirmEvaluation) return wb.evaluationStatusHint
-  if (!wb.hasEvaluationFiles || wb.filesError || preflightProblem.value) return ''
+  if (wb.isEvaluationRunning) {
+    const step = wb.evaluationStepsDisplay.find(row => row.status === 'running')
+    return step?.name ? `正在执行「${step.name}」，进度会自动更新。` : wb.evaluationStatusHint
+  }
+  if (wb.canConfirmEvaluation) return wb.evaluationStatusHint
+  if (!wb.hasEvaluationFiles || wb.filesError) return ''
   if (!wb.canStartEvaluation) return '请至少勾选一份招标文件和一份投标文件。'
   if (!modelReady.value) return '请在内网模型中确认可用的大语言模型。'
   if (wb.isEvaluationCompleted) return '再次评标会生成新记录，原有结果和人工评分将保留。'
@@ -256,6 +282,11 @@ const evaluationErrorFriendly = computed(() => {
 .overview header > svg { position: absolute; width: 170px; bottom: 0; right: 0; opacity: .22; }
 .overview h2 { font-size: 14px; font-weight: 500; color: #d3e4fb; margin: 0 0 7px; }
 .overview header strong { font-size: 24px; letter-spacing: .04em; }
+.waiting-line { position: relative; overflow: hidden; height: 6px; margin: 18px 0 6px; border-radius: 3px; background: #ffffff40; }
+.waiting-line::before { content: ''; display: block; width: 40%; height: 100%; border-radius: inherit; background: #75ecdb;
+  animation: awaiting-task 1.6s ease-in-out infinite alternate; }
+@keyframes awaiting-task { to { transform: translateX(150%); } }
+@media (prefers-reduced-motion: reduce) { .waiting-line::before { animation: none; } }
 .progress-wrap { position: relative; margin-top: 12px; display: flex; align-items: center; gap: 16px; }
 .progress-wrap .el-progress { flex: 1; }
 .progress-wrap :deep(.el-progress-bar__outer) { background: #ffffff40; }
@@ -271,6 +302,7 @@ dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-weight: 600; }
 .missing { color: #667991; font-weight: 400; }
 .guidance, .error { font-size: 13px; line-height: 1.7; padding: 11px 14px; color: #445f7b; background: #f4f7fb; border-radius: 8px; margin: 0 0 14px; overflow-wrap: anywhere; }
 .error { color: #a23030; background: #fff4f4; }
+.guidance.caution { color: #874c06; background: #fff7e8; }
 .actions { display: grid; margin-top: 6px; gap: 10px; }
 .actions .el-button { margin: 0; height: 44px; font-weight: 600; font-size: 15px; }
 .other-actions { margin-top: 14px; flex-wrap: wrap; }

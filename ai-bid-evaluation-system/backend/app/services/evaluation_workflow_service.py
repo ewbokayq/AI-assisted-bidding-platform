@@ -34,6 +34,7 @@ from app.services.chunk_strategy_service import chunk_strategy_service
 from app.services.document_outline_service import document_outline_service
 from app.services.document_parse_service import document_parse_service
 from app.services.embedding_service import embedding_service
+from app.services.evaluation_preflight_service import PreflightError, evaluation_preflight_service
 from app.services.report_export_service import report_export_service
 from app.services.evidence_rerank_service import evidence_rerank_service
 from app.services.llm_client import llm_client
@@ -87,6 +88,11 @@ class WorkflowStepError(ValueError):
     def __init__(self, message: str, *, error_detail: dict | None = None):
         super().__init__(message)
         self.error_detail = error_detail or {}
+
+
+class EvaluationProjectMissing(ValueError):
+    pass
+
 
 DELETED_FILE_MESSAGE = "选择的文件已被删除，请刷新文件列表后重新选择。"
 PIPELINE_STEP_KEYS = {
@@ -594,6 +600,41 @@ class EvaluationWorkflowService:
             payload.update(extra)
         return payload
 
+    @staticmethod
+    def _request_instance(selection_hash: str, request_id: uuid.UUID) -> str:
+        # The existing unique (project_id, run_instance_id) index provides durable deduplication.
+        return str(uuid.uuid5(request_id, selection_hash))
+
+    def _accepted_task(
+        self, db: Session, project_id: int, selection_hash: str,
+        request_id: uuid.UUID, current: EvaluationTask | None,
+    ) -> EvaluationTask | None:
+        if current and self._load_task_context(current).get("client_request_id") == str(request_id):
+            return current
+        # This combination may since have been rerun. Reconstruct a read-only receipt
+        # without rebinding the live task or fetching the historical evidence snapshot.
+        run = EvaluationHistoryRun
+        prior = db.query(
+            run.id, run.source_evaluation_task_id, run.run_instance_id, run.status, run.steps_json,
+            run.current_step_key, run.pending_action, run.error_message, run.model_selection_json,
+            run.tender_file_ids_json, run.bid_file_ids_json, run.update_time,
+        ).filter_by(project_id=project_id, selection_hash=selection_hash,
+                    run_instance_id=self._request_instance(selection_hash, request_id)).first()
+        if not prior:
+            return None
+        return EvaluationTask(
+            id=prior.source_evaluation_task_id, project_id=project_id, selection_hash=selection_hash,
+            status="running" if prior.status == "queued" else prior.status, steps_json=prior.steps_json,
+            current_step=prior.current_step_key, pending_action=prior.pending_action,
+            error_message=prior.error_message, update_time=prior.update_time,
+            selected_tender_file_ids=prior.tender_file_ids_json, selected_bid_file_ids=prior.bid_file_ids_json,
+            context_json=json.dumps({
+                "client_request_id": str(request_id), "history_run_id": prior.id,
+                "run_instance_id": prior.run_instance_id,
+                "model_selection": self._parse_json_text(prior.model_selection_json, {}),
+            }, ensure_ascii=False),
+        )
+
     def get_task_state(
         self,
         db: Session,
@@ -602,6 +643,7 @@ class EvaluationWorkflowService:
         bid_file_ids: list[int] | None,
         *,
         requested_model_selection: dict | None = None,
+        client_request_id: uuid.UUID | None = None,
     ) -> dict:
         tender_ids = list(tender_file_ids or [])
         bid_ids = list(bid_file_ids or [])
@@ -614,6 +656,11 @@ class EvaluationWorkflowService:
             )
         selection_hash = self.compute_selection_hash(project_id, tender_ids, bid_ids)
         task = self.get_task_by_selection_hash(db, project_id, selection_hash)
+        if client_request_id:
+            task = self._accepted_task(db, project_id, selection_hash, client_request_id, task)
+            if task:
+                # Resolve an uncertain submission by its identity, even if the draft changed.
+                return self.serialize_task(task, db=db, receipt=True)
         if not task:
             return self.build_not_started_payload(project_id, tender_ids, bid_ids)
 
@@ -823,7 +870,7 @@ class EvaluationWorkflowService:
                 return dict(raw)
         return None
 
-    def serialize_task(self, task: EvaluationTask, db: Session | None = None) -> dict:
+    def serialize_task(self, task: EvaluationTask, db: Session | None = None, *, receipt: bool = False) -> dict:
         steps = self._load_steps(task)
         completed = sum(1 for step in steps if step["status"] == "success")
         context = {}
@@ -847,9 +894,15 @@ class EvaluationWorkflowService:
                     result["llm_model"] = progress.get("current_llm")
                 step["result"] = result
                 break
-        improvement_progress = self._hydrate_improvement_progress_for_task(
-            task, context, steps, db=db
+        # No score snapshot is available before the suggestion step. A launch receipt
+        # also needs only the already stored progress, not every suggestion and diagnosis.
+        pending_suggestions = task.status == "running" and any(
+            s["key"] == "improvement_suggestions" and s["status"] == "pending" for s in steps
         )
+        if pending_suggestions or receipt:
+            improvement_progress = context.get("improvement_progress")
+        else:
+            improvement_progress = self._hydrate_improvement_progress_for_task(task, context, steps, db=db)
         if isinstance(improvement_progress, dict):
             context = dict(context)
             context["improvement_progress"] = improvement_progress
@@ -885,14 +938,22 @@ class EvaluationWorkflowService:
         selection_key = self.compute_selection_key(task.project_id, tender_ids, bid_ids)
         model_selection = context.get("model_selection") if isinstance(context.get("model_selection"), dict) else None
         model_fp = model_selection_service.model_config_fingerprint(model_selection)
+        queue_status = task.status
+        if task.status == "running" and db is not None and context.get("history_run_id"):
+            queue_status = db.query(EvaluationHistoryRun.status).filter_by(
+                id=context["history_run_id"], project_id=task.project_id, selection_hash=selection_hash
+            ).scalar() or task.status
+        hint = ("任务已提交，等待执行" if queue_status == "queued"
+                else self._status_hint(task.status, task.pending_action))
         return {
             "task_id": task.id,
             "id": task.id,
             "project_id": task.project_id,
             "status": task.status,
             "raw_status": task.status,
-            "message": self._status_hint(task.status, task.pending_action),
-            "status_hint": self._status_hint(task.status, task.pending_action),
+            "queue_status": queue_status,
+            "message": hint,
+            "status_hint": hint,
             "current_step": task.current_step,
             "pending_action": task.pending_action,
             "error_message": task.error_message,
@@ -1226,6 +1287,7 @@ class EvaluationWorkflowService:
         from_step_key: str | None = None,
         model_selection: dict | None = None,
         resume: bool = False,
+        client_request_id: uuid.UUID | None = None,
     ) -> EvaluationTask:
         db = SessionLocal()
         # Resume = continue an existing run (chunk-mode confirm / outline confirm / step retry).
@@ -1236,7 +1298,7 @@ class EvaluationWorkflowService:
             # Serialize acceptance and display number allocation within a project.
             project = db.query(Project).filter(Project.id == project_id).with_for_update().first()
             if not project:
-                raise ValueError("项目不存在")
+                raise EvaluationProjectMissing("项目不存在")
 
             if project_type(project) != "evaluation":
                 raise ValueError("对标项目不能启动 AI 评标")
@@ -1252,18 +1314,17 @@ class EvaluationWorkflowService:
                 raise ValueError("请至少选择1个投标文件")
             resolved_tender = list(dict.fromkeys(resolved_tender))
             resolved_bid = list(dict.fromkeys(resolved_bid))
-            context = self.validate_workflow_files(db, project_id, resolved_tender, resolved_bid)
-            selection_hash = self.compute_selection_hash(
-                project_id,
-                context.tender_file_ids,
-                context.bid_file_ids,
-            )
+            selection_hash = self.compute_selection_hash(project_id, resolved_tender, resolved_bid)
+            task = self.get_task_by_selection_hash(db, project_id, selection_hash, lock=True)
+            if client_request_id and not is_resume:
+                accepted = self._accepted_task(db, project_id, selection_hash, client_request_id, task)
+                if accepted:
+                    return accepted
             # Only the worker reserves the in-process execution key. Reserving it
             # here until *after* commit races workers that can already see the queue.
             with _running_lock:
                 if self._running_key(project_id, selection_hash) in _running_projects:
                     raise ValueError(RUNNING_MESSAGE)
-            task = self.get_task_by_selection_hash(db, project_id, selection_hash, lock=True)
             if not task:
                 task = EvaluationTask(
                     project_id=project_id, status="pending", selection_hash=selection_hash,
@@ -1275,6 +1336,7 @@ class EvaluationWorkflowService:
             elif task.status == "awaiting_confirmation" and not (is_resume or force):
                 raise ValueError("请先完成当前确认，或选择重新全部执行")
 
+            context = self.validate_workflow_files(db, project_id, resolved_tender, resolved_bid)
             previous = self._load_task_context(task)
             existing_run_instance_id = previous.get("run_instance_id")
             logger.info("一键评标启动 operation=%s project_id=%s task_id=%s previous_run=%s status=%s from_step=%s",
@@ -1285,6 +1347,9 @@ class EvaluationWorkflowService:
                 if task.id:
                     cancel_active(db, task, replacing=True)
                 payload = next_attempt(previous, keep_upstream=is_resume)
+                if client_request_id and not is_resume:
+                    payload["client_request_id"] = str(client_request_id)
+                    payload["run_instance_id"] = self._request_instance(selection_hash, client_request_id)
                 task.context_json = json.dumps(payload, ensure_ascii=False)
 
             steps = self._load_steps(task) if is_resume else self._default_steps()
@@ -1301,10 +1366,11 @@ class EvaluationWorkflowService:
             # Resume must keep previously bound models (model_selection=None → reuse).
             bind_request = None if is_resume else model_selection
             bound_selection = self._bind_model_selection(task, bind_request)
-            if not (bound_selection.get("effective") or {}).get(CATEGORY_LLM) and not (
-                bound_selection.get("selected") or {}
-            ).get(CATEGORY_LLM):
-                raise ValueError("当前没有可用的大语言模型，无法执行需要 LLM 的评标任务")
+            model_id = resolve_llm_model_id_from_selection(bound_selection)
+            if not model_id:
+                raise PreflightError("当前没有可用的大语言模型，请重新检测模型状态")
+            if not is_resume:
+                evaluation_preflight_service.validate_for_start(model_id)
             # Persist fingerprint alongside bound selection for later draft matching.
             ctx_payload = self._load_task_context(task)
             ctx_payload["model_config_fingerprint"] = model_selection_service.model_config_fingerprint(
@@ -1342,8 +1408,11 @@ class EvaluationWorkflowService:
         finally:
             db.close()
 
-        # Polling is managed by application lifespan or the standalone worker.
-        # Never fall back to a second executor for an already committed job.
+        # Notify only after commit. The worker still claims the durable row under its usual locks.
+        if settings.EVALUATION_EMBEDDED_WORKER:
+            from app.services.evaluation_worker_pool import evaluation_worker_pool
+
+            evaluation_worker_pool.enqueue_existing(history_run.id)
         return task
 
     def run_claimed_history_run(

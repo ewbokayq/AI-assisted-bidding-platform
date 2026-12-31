@@ -46,7 +46,7 @@ def cancel_active(db, task, *, replacing=False):
 
 def next_attempt(context, *, keep_upstream):
     previous = context.get("history_run_id")
-    for key in ("history_snapshot_at", "history_run_id", "ai_score_progress",
+    for key in ("history_snapshot_at", "history_run_id", "client_request_id", "ai_score_progress",
                 "improvement_progress", "excel_name", "word_name", "excel_path",
                 "word_path", "ai_report_status", "parent_history_run_id"):
         context.pop(key, None)

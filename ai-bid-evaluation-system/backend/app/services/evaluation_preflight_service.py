@@ -1,4 +1,5 @@
 import logging
+from importlib.util import find_spec
 from tempfile import NamedTemporaryFile
 
 from sqlalchemy.orm import Session
@@ -8,14 +9,27 @@ from app.models.ai_score_result import AIScoreResult
 from app.models.evidence_candidate import EvidenceCandidate
 from app.models.score_item import ScoreItem
 from app.services.llm_client import llm_client
-from app.services.evaluation_workflow_service import evaluation_workflow_service
 from app.services.vector_store_service import vector_store_service
 
 
 logger = logging.getLogger(__name__)
 
 
+class PreflightError(ValueError):
+    """A launch blocked by an environment check can be rechecked from the UI."""
+
+
 class EvaluationPreflightService:
+    def _environment_checks(self, model_id: str | None) -> list[dict]:
+        return [self._check_intranet_llm(model_id), self._check_embedding(), self._check_chroma_writable()]
+
+    def validate_for_start(self, model_id: str) -> None:
+        # The transaction already checked file ownership, existence and type.
+        # No model inference, history or demo-statistics queries on the submission path.
+        failed = [check["message"] for check in self._environment_checks(model_id) if not check["passed"]]
+        if failed:
+            raise PreflightError("；".join(failed))
+
     def run_preflight(
         self,
         db: Session,
@@ -39,9 +53,7 @@ class EvaluationPreflightService:
         if tender_file_ids and bid_file_ids:
             checks.extend(self._check_selected_files(db, project_id, tender_file_ids, bid_file_ids))
 
-        checks.append(self._check_intranet_llm(llm_model_id))
-        checks.append(self._check_embedding())
-        checks.append(self._check_chroma_writable())
+        checks.extend(self._environment_checks(llm_model_id))
 
         stats = self._collect_demo_stats(db, project_id, tender_file_ids, bid_file_ids)
         ready = all(item["passed"] for item in checks)
@@ -64,6 +76,8 @@ class EvaluationPreflightService:
         tender_file_ids: list[int],
         bid_file_ids: list[int],
     ) -> list[dict]:
+        from app.services.evaluation_workflow_service import evaluation_workflow_service
+
         results: list[dict] = []
         try:
             evaluation_workflow_service.validate_workflow_files(
@@ -102,14 +116,21 @@ class EvaluationPreflightService:
         model_source = settings.embedding_model_source
         if not (model_source or "").strip():
             return self._check(False, "embedding_model", "Embedding 模型名称或路径未配置")
-        try:
-            import sentence_transformers  # noqa: F401
-        except Exception as exc:
-            return self._check(
-                False,
-                "embedding_model",
-                f"Embedding 依赖未安装，请安装 sentence-transformers：{exc}",
-            )
+        provider = settings.EMBEDDING_PROVIDER.strip().lower()
+        if provider not in {"local", "remote", "company_api"}:
+            return self._check(False, "embedding_model", "Embedding 服务类型不正确")
+        # The API process must not load a local model runtime on every cold start.
+        # Inference (with the actual import for local models) runs in the indexing worker.
+        dependency = {"local": "sentence_transformers", "remote": "requests"}.get(provider)
+        if dependency and find_spec(dependency) is None:
+            return self._check(False, "embedding_model", f"Embedding 依赖未安装，请安装 {dependency}")
+        if provider != "local" and not settings.EMBEDDING_API_URL.strip():
+            return self._check(False, "embedding_model", "未配置 Embedding 接口地址")
+        if provider == "company_api":
+            if not settings.EMBEDDING_API_KEY.strip():
+                return self._check(False, "embedding_model", "未配置 Embedding 接口密钥")
+            if settings.EMBEDDING_RESPONSE_FORMAT != "openai_data_indexed":
+                return self._check(False, "embedding_model", "Embedding 响应格式尚未验证，请联系管理员")
         return self._check(
             True,
             "embedding_model",
@@ -143,6 +164,8 @@ class EvaluationPreflightService:
                 "evidence_count": 0,
                 "ai_score_count": 0,
             }
+
+        from app.services.evaluation_workflow_service import evaluation_workflow_service
 
         selection_hash = evaluation_workflow_service.compute_selection_hash(
             project_id,

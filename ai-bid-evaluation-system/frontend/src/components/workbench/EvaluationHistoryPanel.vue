@@ -10,7 +10,7 @@
             type="warning"
             effect="plain"
           >
-            {{ (wb.activeRunningRunIds || []).length }} 个后台执行中
+            {{ (wb.activeRunningRunIds || []).length }} 个后台任务
           </el-tag>
           <el-checkbox v-model="wb.showAllHistory" @change="refresh">显示全部执行</el-checkbox>
           <el-button link type="primary" :loading="!!wb?.evaluationHistoryLoading" @click="refresh">
@@ -147,8 +147,9 @@
                   </template>
                 </div>
                 <div class="card-meta">
-                  开始：{{ formatTime(run.started_at) }}
+                  提交时间 {{ formatTime(run.started_at) }}
                   <template v-if="run.finished_at"> · 结束：{{ formatTime(run.finished_at) }}</template>
+                  <template v-else-if="run.status === 'queued'"> · 排队中</template>
                   <template v-else-if="run.is_active"> · 进行中</template>
                 </div>
                 <div v-if="run.error_message" class="card-meta error">

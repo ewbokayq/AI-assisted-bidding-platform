@@ -34,6 +34,7 @@ import {
 } from '../utils/workbenchDisplay'
 import { normalizeWorkbenchTab } from '../utils/workbenchNavigation'
 import { useWorkbenchPolling } from './useWorkbenchPolling'
+import { useEvaluationLaunch } from './useEvaluationLaunch'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -48,8 +49,7 @@ import {
   resetEvaluationTask,
   resumeEvaluation,
   saveChunkModes,
-  retryEvaluationStep,
-  runEvaluation
+  retryEvaluationStep
 } from '../api/evaluation'
 import {
   getEvaluationHistoryDetail,
@@ -134,14 +134,6 @@ const EVALUATION_FLOW_STEPS = [
   'AI投标文件补强建议',
   '报告导出'
 ]
-
-const EMPTY_EVALUATION_DEMO_STATS = {
-  tender_file_count: 0,
-  bid_file_count: 0,
-  score_item_count: 0,
-  evidence_count: 0,
-  ai_score_count: 0
-}
 
 export function useProjectWorkbench(projectId, options = {}) {
   const router = useRouter()
@@ -303,7 +295,6 @@ export function useProjectWorkbench(projectId, options = {}) {
   const reviewWorkbench = ref(null)
   const selectedScoreResult = ref(null)
   const evaluationTask = ref(null)
-  const evaluationDemoStats = ref({ ...EMPTY_EVALUATION_DEMO_STATS })
   const evaluationModelSelection = ref({
     selected: {},
     sources: {},
@@ -370,7 +361,9 @@ export function useProjectWorkbench(projectId, options = {}) {
   let stepFilePickResolver = null
   let taskRequest = 0
   let evaluationPollInFlight = false
-  const launchMode = ref(null)
+  const { launchPhase, submitEvaluation, checkSubmittedEvaluation } = useEvaluationLaunch(
+    projectId, (result, attempt) => bindAcceptedEvaluation(result, attempt)
+  )
   const showAllHistory = ref(false)
   let evaluationPollWarningShown = false
   let evaluationStatusLoadSeq = 0
@@ -568,17 +561,22 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   const arraysEqual = (a, b) => a.length === b.length && a.every((item, index) => item === b[index])
 
-  const selectionMatchesEvaluationTask = computed(() => {
-    if (!hasValidEvaluationSelection.value || !evaluationTask.value) {
-      return false
-    }
-    // Backend already returns not_started for model-config mismatch; still require file IDs.
-    const taskTenderIds = [...(evaluationTask.value.tender_file_ids || [])].sort((a, b) => a - b)
-    const taskBidIds = [...(evaluationTask.value.bid_file_ids || [])].sort((a, b) => a - b)
-    const currentTenderIds = [...selectedTenderFileIds.value].sort((a, b) => a - b)
-    const currentBidIds = [...selectedBidFileIds.value].sort((a, b) => a - b)
-    return arraysEqual(currentTenderIds, taskTenderIds) && arraysEqual(currentBidIds, taskBidIds)
-  })
+  const fileKey = (tender = [], bid = []) =>
+    [tender, bid].map(ids => [...(ids || [])].sort((a, b) => a - b).join(',')).join('|')
+  const selectionKey = computed(() => fileKey(selectedTenderFileIds.value, selectedBidFileIds.value))
+  const sameFiles = entry => entry && selectionKey.value === fileKey(entry.tender_file_ids, entry.bid_file_ids)
+  const selectionMatchesEvaluationTask = computed(() =>
+    hasValidEvaluationSelection.value && !!sameFiles(evaluationTask.value))
+  const hasPreviousEvaluation = computed(() =>
+    (selectionMatchesEvaluationTask.value && !!(liveHistoryRunId.value || evaluationTask.value.bound_task_id)) ||
+    sameFiles(historyTaskView.value) || evaluationHistoryGroups.value.some(sameFiles) ||
+    evaluationHistoryItems.value.some(sameFiles) || evaluationHistoryMatch.value?.matched === true
+  )
+  watch(selectionKey, () => {
+    ++historyMatchSeq
+    evaluationHistoryMatch.value = { matched: false }
+    evaluationPreflightError.value = ''
+  }, { flush: 'sync' })
 
   const liveEvaluationRawStatus = computed(() => {
     if (!selectionMatchesEvaluationTask.value) {
@@ -599,7 +597,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   })
 
   const evaluationRawStatus = computed(() => {
-    if (isViewingLiveBoundHistoryRun.value && ['running', 'awaiting_confirmation'].includes(liveEvaluationRawStatus.value)) {
+    if (isViewingLiveBoundHistoryRun.value && liveEvaluationRawStatus.value !== 'not_started') {
       return liveEvaluationRawStatus.value
     }
     if (isViewingHistory.value && historyTaskView.value) {
@@ -610,6 +608,10 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   const isLiveEvaluationRunning = computed(() => liveEvaluationRawStatus.value === 'running')
   const isEvaluationRunning = computed(() => evaluationRawStatus.value === 'running')
+  const isEvaluationQueued = computed(() => {
+    const task = displayedEvaluationTask.value
+    return task?.status === 'queued' || (isEvaluationRunning.value && task?.queue_status === 'queued')
+  })
 
   const isEvaluationAwaitingConfirmation = computed(
     () => evaluationRawStatus.value === 'awaiting_confirmation'
@@ -629,7 +631,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   })
 
   const canStartOneClickEvaluation = computed(() => {
-    if (!hasValidEvaluationSelection.value) return false
+    if (launchPhase.value || !hasValidEvaluationSelection.value) return false
     if (isLiveEvaluationRunning.value) return false
     if (liveEvaluationRawStatus.value === 'awaiting_confirmation') return false
     // Allow re-run of same/different model configs; confirm dialog handles history.
@@ -637,7 +639,7 @@ export function useProjectWorkbench(projectId, options = {}) {
   })
 
   const canRerunAllEvaluation = computed(() => {
-    if (!hasValidEvaluationSelection.value) return false
+    if (launchPhase.value || !hasValidEvaluationSelection.value) return false
     return !isLiveEvaluationRunning.value
   })
 
@@ -837,7 +839,6 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   const refreshEvaluationTaskForSelection = () => {
     if (!projectId) return
-    refreshEvaluationHistoryMatch({ silent: true })
     if (activeTab.value === 'evaluation') {
       loadEvaluationStatus({ silent: true, force: true, skipFilesRefresh: true })
       return
@@ -1074,9 +1075,6 @@ export function useProjectWorkbench(projectId, options = {}) {
       await fetchFiles()
       pruneEvaluationFileSelection()
       await fetchEvaluationTask()
-      if (activeTab.value === 'evaluation') {
-        await loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
-      }
       if (activeTab.value === 'results') {
         await loadScoreResults()
       }
@@ -1129,9 +1127,6 @@ export function useProjectWorkbench(projectId, options = {}) {
 
       // fetchFiles already selects the only available file unless explicitly cleared.
       await fetchEvaluationTask()
-      if (activeTab.value === 'evaluation') {
-        await loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
-      }
     } finally {
       uploading.value = false
     }
@@ -2275,7 +2270,8 @@ export function useProjectWorkbench(projectId, options = {}) {
         stopHistoryPolling()
       }
       if (selection !== historyLoadSeq) return
-      if (refreshSelected && selectedHistoryRunId.value) {
+      // The live poll already carries this run's steps. Avoid a second, heavier detail poll.
+      if (refreshSelected && selectedHistoryRunId.value && !isViewingLiveBoundHistoryRun.value) {
         try {
           const detailResult = await getEvaluationHistoryDetail(
             projectId,
@@ -2440,7 +2436,7 @@ export function useProjectWorkbench(projectId, options = {}) {
             rememberExecutionProgress(evaluationTask.value)
           }
         }
-        if (!reloadLiveResults || activeTab.value === 'results') return
+        if (!reloadLiveResults || activeTab.value === 'results' || activeTab.value === 'evaluation') return
         if (keepBoundResults && workbenchBoundHistoryRunId.value) {
           return getEvaluationHistoryResults(projectId, workbenchBoundHistoryRunId.value, {
             silent: true
@@ -2533,10 +2529,9 @@ export function useProjectWorkbench(projectId, options = {}) {
           applyHistoryFilesToDraft(summary)
           applyHistoryModelsToDraft(detail)
           // Keep status/match hints in sync without treating this as a user edit.
-          await refreshEvaluationHistoryMatch({ silent: true })
-          if (seq !== historyLoadSeq) return
-          if (activeTab.value === 'evaluation') {
-            await loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
+          refreshEvaluationHistoryMatch({ silent: true })
+          if (activeTab.value === 'evaluation' && !isViewingLiveBoundHistoryRun.value) {
+            loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
           }
         } finally {
           // Flush nested watcher microtasks before releasing the guard.
@@ -2546,6 +2541,14 @@ export function useProjectWorkbench(projectId, options = {}) {
         }
       }
 
+      // The evaluation tab needs status, not the previous run's documents and evidence.
+      if (activeTab.value === 'evaluation' && !openResults) {
+        if (Number(reviewWorkbench.value?.history_run_id) !== normalizedId) {
+          reviewWorkbench.value = null
+          aiScoreResults.value = []
+        }
+        return
+      }
       // Results snapshot is created only after AI scoring. Missing snapshot must NOT
       // clear selectedHistoryRunId — that was why checkmarks vanished until AI score finished.
       try {
@@ -2741,9 +2744,6 @@ export function useProjectWorkbench(projectId, options = {}) {
           (pollStatus === 'completed' || pollStatus === 'failed')
         ) {
           loadEvaluationHistory({ silent: true })
-          if (activeTab.value === 'evaluation' && !isViewingHistory.value) {
-            loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
-          }
         }
       }
     } catch (error) {
@@ -2771,87 +2771,44 @@ export function useProjectWorkbench(projectId, options = {}) {
     () => fetchEvaluationTask({ silent: true, isPolling: true }), 2000
   )
 
-  const resetEvaluationDemoStats = (tenderCount = 0, bidCount = 0) => {
-    evaluationDemoStats.value = {
-      ...EMPTY_EVALUATION_DEMO_STATS,
-      tender_file_count: tenderCount,
-      bid_file_count: bidCount
-    }
-  }
-
-  const loadEvaluationStatus = async ({
-    silent = true,
-    force = false,
-    skipFilesRefresh = false
-  } = {}) => {
-    if (!projectId) return null
-
-    if (evaluationStatusLoadPromise && !force) {
-      return evaluationStatusLoadPromise
-    }
-
+  const loadEvaluationStatus = async ({ silent = true, force = false, skipFilesRefresh = false } = {}) => {
+    if (!projectId) return
+    if (evaluationStatusLoadPromise && !force) return evaluationStatusLoadPromise
     const seq = ++evaluationStatusLoadSeq
-    evaluationPreflightLoading.value = true
-    evaluationPreflightError.value = ''
-
     evaluationStatusLoadPromise = Promise.resolve().then(async () => {
       try {
         if (!skipFilesRefresh) await fetchFiles({ silent })
-        if (seq !== evaluationStatusLoadSeq) return null
-
+        if (seq !== evaluationStatusLoadSeq) return
         syncEvaluationFileSelection()
-        const tenderIds = [...selectedTenderFileIds.value]
-        const bidIds = [...selectedBidFileIds.value]
-
-        if (tenderIds.length === 0 || bidIds.length === 0) {
-          resetEvaluationDemoStats(tenderIds.length, bidIds.length)
-          return null
-        }
-
-        await fetchEvaluationTask({ silent: true })
-        if (seq !== evaluationStatusLoadSeq) return null
-
-        const result = await getEvaluationPreflight(
-          projectId,
-          {
-            tenderFileIds: tenderIds,
-            bidFileIds: bidIds,
-            modelSelection: evaluationModelSelection.value
-          },
-          { silent, skipErrorToast: silent }
-        )
-        if (seq !== evaluationStatusLoadSeq) return null
-        if (result.data?.ready === false) {
-          evaluationPreflightError.value = result.data.message || '评标准备检查未通过。'
-        }
-        evaluationDemoStats.value = {
-          ...EMPTY_EVALUATION_DEMO_STATS,
-          ...(result.data?.stats || {})
-        }
-        return result.data
+        if (hasValidEvaluationSelection.value) await fetchEvaluationTask({ silent })
       } catch (error) {
-        if (seq !== evaluationStatusLoadSeq) return null
-        const tenderCount = selectedTenderFileIds.value.length
-        const bidCount = selectedBidFileIds.value.length
-        resetEvaluationDemoStats(tenderCount, bidCount)
-        evaluationPreflightError.value = '暂时无法检查评标环境，请稍后重试。'
-        if (!silent) {
-          logRequestError(error, '加载演示数据状态失败')
-        }
-        return null
+        if (!silent) logRequestError(error, '加载评标状态失败')
       } finally {
-        if (seq === evaluationStatusLoadSeq) {
-          evaluationPreflightLoading.value = false
-          evaluationStatusLoadPromise = null
-        }
+        if (seq === evaluationStatusLoadSeq) evaluationStatusLoadPromise = null
       }
     })
-
     return evaluationStatusLoadPromise
   }
 
-  const fetchEvaluationPreflight = async ({ silent = true } = {}) => {
-    return loadEvaluationStatus({ silent, force: true, skipFilesRefresh: true })
+  // Only an explicit recheck after a rejected launch needs the separate diagnostics API.
+  const fetchEvaluationPreflight = async () => {
+    if (evaluationPreflightLoading.value || !hasValidEvaluationSelection.value) return
+    const key = selectionKey.value
+    evaluationPreflightLoading.value = true
+    try {
+      const { data } = await getEvaluationPreflight(projectId, {
+        tenderFileIds: selectedTenderFileIds.value,
+        bidFileIds: selectedBidFileIds.value,
+        modelSelection: evaluationModelSelection.value
+      }, { silent: true, timeout: 10000 })
+      if (key !== selectionKey.value) return
+      evaluationPreflightError.value = data?.ready ? '' : data?.message || '评标准备检查未通过。'
+      return data
+    } catch {
+      if (key === selectionKey.value) evaluationPreflightError.value = '暂时无法检查评标环境，请稍后重试。'
+    } finally {
+      evaluationPreflightLoading.value = false
+    }
   }
 
   const showFriendlyErrorDialog = async (friendly, detail, title = '提示') => {
@@ -2874,7 +2831,12 @@ export function useProjectWorkbench(projectId, options = {}) {
     }
   }
 
-  const bindAcceptedEvaluation = (result) => {
+  const bindAcceptedEvaluation = (result, attempt) => {
+    if (selectionKey.value !== fileKey(attempt.tenderFileIds, attempt.bidFileIds)) {
+      ElMessage.success('任务已提交，请在历史评标组合中查看进度')
+      loadEvaluationHistory({ silent: true })
+      return
+    }
     // Reused task ID, new execution. Bind immediately, before any poll can
     // merge the old 100% progress, report or outline confirmation into it.
     ++taskRequest
@@ -2888,25 +2850,24 @@ export function useProjectWorkbench(projectId, options = {}) {
     const acceptedId = liveHistoryRunId.value
     if (acceptedId) {
       selectedHistoryRunId.value = acceptedId
-      historyTaskView.value = { ...result.data, is_history: true, is_active: true }
+      historyTaskView.value = { ...result.data, is_history: true, is_active: isLiveEvaluationRunning.value }
       try {
         sessionStorage.setItem(HISTORY_STORAGE_KEY, String(acceptedId))
       } catch {
         /* Session storage is optional. */
       }
-      startHistoryPolling()
+      if (isLiveEvaluationRunning.value) startHistoryPolling()
     }
     evaluationStuckWarning.value = false
     evaluationProgressUnchangedSince.value = Date.now()
     evaluationPollWarningShown = false
-    ElMessage.success(result.message || '任务已开始')
-    startEvaluationPolling()
-    loadEvaluationHistory({ silent: true, refreshSelected: true })
-    refreshEvaluationHistoryMatch({ silent: true })
+    if (activeTab.value !== 'evaluation') ElMessage.success('已确认本轮评标任务')
+    if (isLiveEvaluationRunning.value) startEvaluationPolling()
+    loadEvaluationHistory({ silent: true })
   }
 
   const handleStartEvaluation = async (force = false) => {
-    if (evaluationStarting.value || evaluationResetting.value) return
+    if (launchPhase.value || evaluationStarting.value || evaluationResetting.value) return
     if (filesError.value) return ElMessage.warning(filesError.value)
     pruneEvaluationFileSelection()
     if (!canStartEvaluation.value) return ElMessage.warning('请至少选择1个招标文件和1个投标文件')
@@ -2926,13 +2887,11 @@ export function useProjectWorkbench(projectId, options = {}) {
     const submitted = draft()
     const config = JSON.parse(submitted)
     evaluationStarting.value = true
-    launchMode.value = force ? 'all' : 'one'
-    let runSubmitted = false
     try {
-      // Full restarts never need to fetch previous scores or match model versions.
-      const match = force ? null : await refreshEvaluationHistoryMatch({ silent: true })
-      if (force || match?.matched || liveEvaluationRawStatus.value === 'completed') {
-        const llm = normalizeModelDisplayName(match?.requested_models?.llm || config.modelSelection.selected.llm)
+      // The confirmation must not wait for another round trip to history or preflight.
+      if (force || hasPreviousEvaluation.value || liveEvaluationRawStatus.value === 'completed') {
+        launchPhase.value = 'confirming'
+        const llm = normalizeModelDisplayName(config.modelSelection.selected.llm)
         const notice = liveEvaluationRawStatus.value === 'awaiting_confirmation'
           ? '这会结束当前待确认的流程。'
           : ''
@@ -2947,50 +2906,23 @@ export function useProjectWorkbench(projectId, options = {}) {
         }
       }
 
-      const { data: preflight } = await getEvaluationPreflight(projectId, config, {
-        silent: true, skipErrorToast: true
-      })
       if (submitted !== draft()) {
         ElMessage.warning('文件或模型选择已变化，请确认后重新启动')
         return
       }
-      if (!preflight?.ready) {
-        const failedChecks = (preflight?.checks || [])
-          .filter((item) => !item.passed)
-          .map((item) => item.message)
-        const reason = failedChecks.join('；') || preflight?.message || '前置校验未通过'
-        evaluationPreflightError.value = reason
-        ElMessage.warning(reason)
-        return
-      }
-
       evaluationPreflightError.value = ''
-      const result = await runEvaluation(projectId, { ...config, rerunAll: force })
-      runSubmitted = true
-      if (submitted !== draft()) {
-        ElMessage.success('任务已提交，请在历史评标组合中查看进度')
-        loadEvaluationHistory({ silent: true })
-        return
-      }
-      bindAcceptedEvaluation(result)
+      await submitEvaluation({ ...config, rerunAll: force })
     } catch (error) {
       logRequestError(error, '一键AI评标启动失败')
-      if (runSubmitted) {
-        ElMessage.warning('任务已提交，状态刷新失败，请稍后刷新页面查看。')
-        startEvaluationPolling()
+      const { friendly, detail } = extractFriendlyError(error, formatApiErrorMessage(error))
+      if (error.response?.data?.data?.preflight_failed) {
+        evaluationPreflightError.value = friendly
       } else {
-        const { friendly, detail } = extractFriendlyError(error, formatApiErrorMessage(error))
         await showFriendlyErrorDialog(friendly, detail, '一键AI评标失败')
       }
-      try {
-        await fetchEvaluationTask({ silent: true })
-      } catch (pollError) {
-        if (!isRequestCanceled(pollError)) {
-          logRequestError(pollError, '启动失败后拉取评标状态失败')
-        }
-      }
+      if (/正在执行|等待确认/.test(friendly)) fetchEvaluationTask({ silent: true })
     } finally {
-      launchMode.value = null
+      if (launchPhase.value === 'confirming') launchPhase.value = ''
       evaluationStarting.value = false
     }
   }
@@ -3777,9 +3709,9 @@ export function useProjectWorkbench(projectId, options = {}) {
 
   watch(activeTab, async (tab) => {
     if (tab === 'evaluation') {
-      await loadEvaluationHistory({ silent: true })
-      await refreshEvaluationHistoryMatch({ silent: true })
+      loadEvaluationHistory({ silent: true })
       await loadEvaluationStatus({ silent: true })
+      if (!launchPhase.value) refreshEvaluationHistoryMatch({ silent: true })
       return
     }
     if (tab === 'results') {
@@ -3814,16 +3746,13 @@ export function useProjectWorkbench(projectId, options = {}) {
     },
     async (next, prev) => {
       if (!next || next === prev) return
-      if (historyConfigSyncDepth > 0) return
+      evaluationPreflightError.value = ''
+      if (historyConfigSyncDepth > 0 || launchPhase.value) return
       if (!hasValidEvaluationSelection.value) {
         clearHistorySelectionForConfigMismatch()
         return
       }
       await rematchHistoryForCurrentConfig({ reason: 'user_model_change' })
-      if (!selectedHistoryRunId.value) {
-        if (activeTab.value === 'evaluation') await fetchEvaluationPreflight()
-        else await fetchEvaluationTask({ silent: true })
-      }
     }
   )
 
@@ -3880,9 +3809,12 @@ export function useProjectWorkbench(projectId, options = {}) {
   )
 
   onMounted(async () => {
+    const selection = historyLoadSeq
+    const history = loadEvaluationHistory({ silent: true })
     await refreshFiles()
-    await fetchEvaluationTask()
-    await loadEvaluationHistory({ silent: true })
+    if (selection !== historyLoadSeq || launchPhase.value) return
+    await Promise.all([history, fetchEvaluationTask()])
+    if (selection !== historyLoadSeq || launchPhase.value) return
     if (selectedHistoryRunId.value) {
       await selectHistoryRun(selectedHistoryRunId.value, {
         openResults: activeTab.value === 'results',
@@ -3890,7 +3822,7 @@ export function useProjectWorkbench(projectId, options = {}) {
       })
     }
     if (activeTab.value === 'evaluation' && !isViewingHistory.value) {
-      await loadEvaluationStatus({ silent: true, skipFilesRefresh: true })
+      syncEvaluationFileSelection()
     }
   })
 
@@ -4006,6 +3938,8 @@ export function useProjectWorkbench(projectId, options = {}) {
     evaluationTask,
     evaluationRawStatus,
     isLiveEvaluationRunning,
+    isEvaluationQueued,
+    hasPreviousEvaluation,
     isEvaluationRunning,
     isEvaluationAwaitingConfirmation,
     isEvaluationCompleted,
@@ -4014,13 +3948,13 @@ export function useProjectWorkbench(projectId, options = {}) {
     evaluationStatusHint,
     effectiveEvaluationStatus,
     evaluationStarting,
-    launchMode,
+    launchPhase,
+    checkSubmittedEvaluation,
     showAllHistory,
     evaluationResetting,
     evaluationStuckWarning,
     evaluationSteps,
     evaluationStepsDisplay,
-    evaluationDemoStats,
     evaluationModelSelection,
     evaluationModelCatalog,
     evaluationHistoryItems,

@@ -9,6 +9,7 @@ export function getEvaluationTask(
   options = {}
 ) {
   const params = {}
+  if (options.clientRequestId) params.client_request_id = options.clientRequestId
   if (tenderFileIds?.length) {
     params.tender_file_ids = tenderFileIds.join(',')
   }
@@ -50,11 +51,12 @@ export function getEvaluationPreflight(
   })
 }
 
-export function runEvaluation(projectId, { tenderFileIds, bidFileIds, rerunAll = false, modelSelection = null }) {
+export function runEvaluation(projectId, { tenderFileIds, bidFileIds, rerunAll = false, modelSelection = null, clientRequestId }) {
   const body = {
     tender_file_ids: tenderFileIds,
     bid_file_ids: bidFileIds,
-    rerun_all: rerunAll
+    rerun_all: rerunAll,
+    client_request_id: clientRequestId
   }
   if (modelSelection) {
     body.model_selection = modelSelection
@@ -63,7 +65,8 @@ export function runEvaluation(projectId, { tenderFileIds, bidFileIds, rerunAll =
     `/api/evaluation/project/${projectId}/run`,
     body,
     {
-      timeout: RUN_TIMEOUT_MS,
+      // This request only accepts a run. On timeout we reconcile by request ID.
+      timeout: 12000,
       skipErrorToast: true
     }
   )

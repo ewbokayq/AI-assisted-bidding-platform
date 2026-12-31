@@ -316,11 +316,15 @@ watch(
     evidenceDialogVisible.value = false
     listFilter.value = 'all'
     listKeyword.value = ''
-    if (nextId) {
-      wb?.loadImprovementFailureMap?.(nextId, { silent: true })
-    }
     nextTick(() => releasePageScroll())
   }
+)
+
+// This tab stays mounted during launch. Wait until results are actually visible.
+watch(
+  () => wb.activeTab === 'results' ? wb.selectedHistoryRunId : null,
+  id => { if (id) wb.loadImprovementFailureMap(id, { silent: true }) },
+  { immediate: true }
 )
 
 function handleSelectAspect(fileId) {

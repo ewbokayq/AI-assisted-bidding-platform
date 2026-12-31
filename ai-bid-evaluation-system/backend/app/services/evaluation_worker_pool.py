@@ -54,6 +54,7 @@ class EvaluationWorkerPool:
         self.worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         self.resources = ResourceLimiter()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._active_lock = threading.Lock()
         self._active_run_ids: set[int] = set()
@@ -180,6 +181,7 @@ class EvaluationWorkerPool:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         deadline = time.monotonic() + 5
         for thread in (self._thread, self._heartbeat_thread):
             if thread:
@@ -195,10 +197,16 @@ class EvaluationWorkerPool:
 
     def enqueue_existing(self, history_run_id: int) -> None:
         """Wake loop; run is already queued in DB."""
+        self._wake.set()
         logger.info("评标任务已入队 history_run_id=%s", history_run_id)
 
     def _loop(self) -> None:
-        while not self._stop.wait(settings.EVALUATION_WORKER_POLL_SECONDS or 1.0):
+        while not self._stop.is_set():
+            # Embedded workers wake on commit. Keep timed polling for other processes.
+            self._wake.wait(settings.EVALUATION_WORKER_POLL_SECONDS or 1.0)
+            self._wake.clear()
+            if self._stop.is_set():
+                return
             try:
                 self._tick()
             except Exception:
@@ -238,6 +246,8 @@ class EvaluationWorkerPool:
             with self._active_lock:
                 self._executors.add(thread)
                 thread.start()
+            if self._active_count() < self.max_concurrent:
+                self._wake.set()
         finally:
             db.close()
 
@@ -467,6 +477,7 @@ class EvaluationWorkerPool:
                 self._owners.pop(history_run_id, None)
                 self._executors.discard(threading.current_thread())
             db.close()
+            self._wake.set()
 
 
 evaluation_worker_pool = EvaluationWorkerPool()

@@ -2,6 +2,7 @@ import logging
 import traceback
 import json
 from datetime import datetime
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, ValidationError
@@ -14,8 +15,8 @@ from app.models.chunk_strategy_confirmation import ChunkStrategyConfirmation
 from app.models.project import Project
 from app.models.evaluation_task import EvaluationTask
 from app.schemas.evaluation import EvaluationRunRequest
-from app.services.evaluation_preflight_service import evaluation_preflight_service
-from app.services.evaluation_workflow_service import evaluation_workflow_service
+from app.services.evaluation_preflight_service import PreflightError, evaluation_preflight_service
+from app.services.evaluation_workflow_service import EvaluationProjectMissing, evaluation_workflow_service
 from app.utils.friendly_error import to_friendly_message
 from app.utils.response import error_response, success_response
 
@@ -96,20 +97,6 @@ def _log_run_request(
         selection_hash,
     )
     return selection_hash
-
-
-def _log_existing_task_status(db: Session, project_id: int, selection_hash: str) -> None:
-    task = evaluation_workflow_service.get_task_by_selection_hash(db, project_id, selection_hash)
-    if not task:
-        logger.info("当前文件组合无历史任务：project_id=%s selection_hash=%s", project_id, selection_hash)
-        return
-    logger.info(
-        "当前文件组合任务状态：project_id=%s task_id=%s status=%s selection_hash=%s",
-        project_id,
-        task.id,
-        task.status,
-        task.selection_hash,
-    )
 
 
 def _friendly_db_error(exc: Exception) -> tuple[str, int]:
@@ -214,13 +201,15 @@ def get_evaluation_task(
     embedding_model_id: str | None = Query(None, description="当前待执行 Embedding 模型 ID"),
     reranker_model_id: str | None = Query(None, description="当前待执行 Reranker 模型 ID"),
     db: Session = Depends(get_db),
+    client_request_id: UUID | None = None,
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         return error_response("项目不存在", code=404, status_code=404)
 
     try:
-        evaluation_workflow_service.recover_stale_running_tasks(db, project_id=project_id)
+        if not client_request_id:
+            evaluation_workflow_service.recover_stale_running_tasks(db, project_id=project_id)
         requested_model_selection = None
         selected = {}
         if llm_model_id:
@@ -240,6 +229,7 @@ def get_evaluation_task(
                 _parse_id_list(tender_file_ids),
                 _parse_id_list(bid_file_ids),
                 requested_model_selection=requested_model_selection,
+                client_request_id=client_request_id,
             )
         )
     except Exception as exc:
@@ -254,23 +244,14 @@ def get_evaluation_task(
 
 @router.post("/project/{project_id}/run")
 def run_evaluation(project_id: int, body: EvaluationRunRequest, db: Session = Depends(get_db)):
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        return error_response("项目不存在", code=404, status_code=404)
-
     selection_hash = ""
     try:
+        # Release the read-only project-scope lookup. Acceptance uses a separate
+        # transaction, and its queue row must be visible under MySQL REPEATABLE READ.
+        db.rollback()
         tender_file_ids = list(body.tender_file_ids or [])
         bid_file_ids = list(body.bid_file_ids or [])
         selection_hash = _log_run_request(project_id, tender_file_ids, bid_file_ids, body.rerun_all)
-        _log_existing_task_status(db, project_id, selection_hash)
-
-        evaluation_workflow_service.validate_workflow_files(
-            db,
-            project_id,
-            tender_file_ids,
-            bid_file_ids,
-        )
         model_selection = None
         if body.model_selection is not None:
             if hasattr(body.model_selection, "model_dump"):
@@ -283,13 +264,13 @@ def run_evaluation(project_id: int, body: EvaluationRunRequest, db: Session = De
             bid_file_ids=bid_file_ids,
             force=body.rerun_all,
             model_selection=model_selection,
+            client_request_id=body.client_request_id,
         )
 
-        payload = evaluation_workflow_service.serialize_task(task, db=db)
-        payload["task_id"] = task.id
-        payload["status"] = "running"
-        payload["raw_status"] = "running"
-        message = "任务已开始"
+        payload = evaluation_workflow_service.serialize_task(task, db=db, receipt=True)
+        message = {"queued": "任务已提交，等待执行", "running": "评标已开始"}.get(
+            payload["queue_status"], "已找到本次评标记录"
+        )
         logger.info(
             "一键评标 run 成功：project_id=%s task_id=%s selection_hash=%s",
             project_id,
@@ -297,6 +278,11 @@ def run_evaluation(project_id: int, body: EvaluationRunRequest, db: Session = De
             selection_hash,
         )
         return success_response(payload, message=message)
+    except EvaluationProjectMissing as exc:
+        return error_response(str(exc), code=404, status_code=404)
+    except PreflightError as exc:
+        return error_response(str(exc), code=400, status_code=400,
+                              data={"preflight_failed": True, "error": str(exc)})
     except ValueError as exc:
         logger.warning(
             "一键评标 run 业务校验失败：project_id=%s selection_hash=%s error=%s",

@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -65,7 +66,8 @@ class EvaluationScopeTests(unittest.TestCase):
             workflow.evaluation_workflow_service.start_async(2, tender_file_ids=[2], bid_file_ids=[4])
 
     def test_evaluation_accepts_own_files_only(self):
-        with patch.object(workflow.model_health_service, "get_all", return_value={"qwen3.5-27b": {"status": "healthy"}}):
+        with patch.object(workflow.model_health_service, "get_all", return_value={"qwen3.5-27b": {"status": "healthy"}}), \
+             patch.object(workflow.evaluation_preflight_service, "validate_for_start"):
             for bid, code in [(4, 400), (3, 200)]:
                 reply = self.client.post("/api/evaluation/project/1/run", json={
                     "tender_file_ids": [1], "bid_file_ids": [bid],
@@ -73,6 +75,23 @@ class EvaluationScopeTests(unittest.TestCase):
                 })
                 self.assertEqual(reply.status_code, code, reply.text)
         self.assertGreater(reply.json()["data"]["history_run_id"], 3)
+
+    def test_lookup_specific_request(self):
+        url = "/api/evaluation/project/1"
+        key = str(uuid4())
+        query = {"tender_file_ids": "1", "bid_file_ids": "3", "client_request_id": key}
+        body = {"tender_file_ids": [1], "bid_file_ids": [3], "client_request_id": key}
+        self.assertEqual(self.client.get(url, params=query).json()["data"]["status"], "not_started")
+        with patch.object(workflow.model_health_service, "get_all", return_value={"qwen3.5-27b": {"status": "healthy"}}), \
+             patch.object(workflow.evaluation_preflight_service, "validate_for_start"):
+            reply = self.client.post(url + "/run", json=body)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        state = self.client.get(url, params=query).json()["data"]
+        self.assertEqual(state["history_run_id"], reply.json()["data"]["history_run_id"])
+        self.assertEqual(state["queue_status"], "queued")
+        self.assertEqual(state["context"]["client_request_id"], key)
+        body["client_request_id"] = "../invalid"
+        self.assertEqual(self.client.post(url + "/run", json=body).status_code, 400)
 
     def test_project_and_indirect_tool_routes(self):
         for method, url in [
